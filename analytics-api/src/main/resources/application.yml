@@ -1,0 +1,52 @@
+spring:
+  application:
+    name: analytics-api
+
+  # Redis holds the hot windowed metrics written by the Spark job.
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
+      lettuce:
+        pool:
+          enabled: true
+          max-active: 16
+          max-idle: 8
+          min-idle: 2
+
+server:
+  # 8082 on purpose. 8080 is the Spark master UI and 8081 is the Spark worker UI in
+  # docker-compose.yml, so the API cannot use either without colliding.
+  port: ${SERVER_PORT:8082}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # docker-compose healthchecks poll /actuator/health; do not remove it.
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when-authorized
+
+# Hive JDBC settings for the batch query path. Consumed by the API agent's implementation.
+analytics:
+  hive:
+    jdbc-url: ${HIVE_JDBC_URL:jdbc:hive2://localhost:10000/default}
+    username: ${HIVE_USER:hive}
+    password: ${HIVE_PASSWORD:}
+    query-timeout-seconds: 30
+  metrics:
+    # Must match the window size the Spark job aggregates on.
+    window-seconds: 60
+    # How long a Redis metric key is considered fresh before the API reports it as stale.
+    staleness-threshold-seconds: 180
+
+logging:
+  level:
+    root: INFO
+    com.analytics: DEBUG

@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>com.analytics</groupId>
+    <artifactId>real-time-analytics-platform</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </parent>
+
+  <artifactId>streaming-job</artifactId>
+  <name>streaming-job</name>
+  <description>Spark Structured Streaming job: Kafka to Redis (hot) and Hive/Parquet (batch).</description>
+
+  <properties>
+    <main.class>com.analytics.streaming.StreamingJob</main.class>
+  </properties>
+
+  <dependencies>
+    <!-- Shared event model. Compile scope: it must be bundled into the uber-jar. -->
+    <dependency>
+      <groupId>com.analytics</groupId>
+      <artifactId>common</artifactId>
+    </dependency>
+
+    <!--
+      SPARK DEPENDENCIES ARE `provided` ON PURPOSE.
+
+      spark-submit puts the entire Spark runtime on the classpath already. Bundling Spark into
+      the uber-jar would:
+        * balloon the artifact from a few MB to hundreds of MB;
+        * risk a version mismatch between the bundled Spark and the cluster's Spark, which
+          surfaces as confusing NoSuchMethodError / AbstractMethodError at runtime rather than
+          at build time;
+        * duplicate Scala and Hadoop classes, producing classloader conflicts.
+
+      `provided` means "compile against it, do not ship it". maven-shade-plugin only bundles
+      runtime-scope dependencies, so marking these `provided` is exactly what keeps them out of
+      the shaded jar.
+
+      NOTE: spark-sql-kafka-0-10 is the one that is genuinely NOT on a stock Spark classpath.
+      It is kept `provided` here because the standard deployment supplies it via the
+      spark-submit "packages" flag, as org.apache.spark:spark-sql-kafka-0-10_2.13:${spark.version}
+      (see streaming-job/src/main/java/com/analytics/streaming/StreamingJob.java for the exact
+      command). If you would rather ship it inside the jar, change this single dependency to
+      compile scope and the shade plugin will pick it up. Do not change the others.
+
+      This is Structured Streaming. The legacy `spark-streaming` (DStreams) artifact is
+      deliberately absent.
+    -->
+    <dependency>
+      <groupId>org.apache.spark</groupId>
+      <artifactId>spark-core_${scala.binary.version}</artifactId>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.spark</groupId>
+      <artifactId>spark-sql_${scala.binary.version}</artifactId>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.spark</groupId>
+      <artifactId>spark-sql-kafka-0-10_${scala.binary.version}</artifactId>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.spark</groupId>
+      <artifactId>spark-hive_${scala.binary.version}</artifactId>
+      <scope>provided</scope>
+    </dependency>
+
+    <!-- Test -->
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>testcontainers-junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>testcontainers-kafka</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals>
+              <goal>shade</goal>
+            </goals>
+            <configuration>
+              <createDependencyReducedPom>false</createDependencyReducedPom>
+              <shadedArtifactAttached>false</shadedArtifactAttached>
+              <filters>
+                <filter>
+                  <artifact>*:*</artifact>
+                  <excludes>
+                    <!--
+                      Signature files describe the ORIGINAL jar's contents. Once shade merges
+                      many jars into one, the signatures no longer match and the JVM rejects the
+                      archive with "Invalid signature file digest for Manifest main attributes".
+                      Excluding them is mandatory for any uber-jar.
+                    -->
+                    <exclude>META-INF/*.SF</exclude>
+                    <exclude>META-INF/*.DSA</exclude>
+                    <exclude>META-INF/*.RSA</exclude>
+                    <exclude>META-INF/*.EC</exclude>
+                    <!-- Multiple module-info descriptors cannot be merged meaningfully. -->
+                    <exclude>module-info.class</exclude>
+                    <exclude>META-INF/versions/*/module-info.class</exclude>
+                  </excludes>
+                </filter>
+              </filters>
+              <transformers>
+                <!--
+                  ServicesResourceTransformer CONCATENATES META-INF/services/* entries instead of
+                  letting one jar's copy overwrite another's. Without it, Spark's DataSource V2
+                  registrations collide and the Kafka source fails to resolve at runtime with
+                  "Failed to find data source: kafka". This single line is the most commonly
+                  omitted and most commonly fatal part of a Spark uber-jar.
+                -->
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                  <mainClass>${main.class}</mainClass>
+                </transformer>
+              </transformers>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

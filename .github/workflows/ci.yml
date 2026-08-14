@@ -1,0 +1,270 @@
+# CI for the Real-Time E-Commerce Analytics Platform.
+#
+# Structured so that failures are cheap to diagnose from the Actions UI alone, because this
+# project is developed in an environment that cannot resolve Maven dependencies locally. CI is
+# the first place the code is ever genuinely compiled.
+#
+# Job order and intent:
+#   1. compile           - fastest possible signal that the Java is syntactically and type correct.
+#                          Runs alone first; if this fails nothing else is worth running.
+#   2. unit-tests        - surefire only, no Docker. A failure here is a logic bug.
+#   3. integration-tests - failsafe + Testcontainers, needs Docker. A failure here is an
+#                          environment/integration problem, NOT a compile or logic problem.
+#                          Kept in its own job precisely so the two are never confused.
+#   4. build-artifacts   - packages the shaded jars, proving the shade config actually works.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # -B batch mode, no colour/progress spam. -ntp hides transfer noise so real errors stand out.
+  MAVEN_ARGS: "-B -ntp"
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Pure compile. The fastest signal that the code is valid Java.
+  # ---------------------------------------------------------------------------
+  compile:
+    name: Compile (fast fail)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      # Compiles main sources across all four modules. This is the single most valuable step in
+      # the whole workflow: it is the first point at which anything is truly type-checked.
+      - name: Compile all modules
+        run: mvn ${{ env.MAVEN_ARGS }} -q compile
+
+      # Test sources are compiled separately so a broken test does not masquerade as broken
+      # production code. test-compile also type-checks the Testcontainers usage without needing
+      # a Docker daemon.
+      - name: Compile test sources
+        run: mvn ${{ env.MAVEN_ARGS }} -q test-compile
+
+  # ---------------------------------------------------------------------------
+  # 2. Unit tests. No Docker, no network services.
+  # ---------------------------------------------------------------------------
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    needs: compile
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      # skipITs stays at its default of true here, so failsafe does not run and no Docker is
+      # required. Surefire runs everything that is not named *IT.
+      - name: Run unit tests
+        run: mvn ${{ env.MAVEN_ARGS }} verify -DskipITs=true 2>&1 | tee unit-tests.log
+
+      - name: Publish test report
+        uses: mikepenz/action-junit-report@v5
+        if: always()
+        with:
+          report_paths: "**/target/surefire-reports/TEST-*.xml"
+          check_name: Unit test results
+          fail_on_failure: false
+
+      # Uploaded on failure so a red build can be diagnosed entirely from the Actions UI,
+      # without anyone needing a local checkout that can resolve dependencies.
+      - name: Upload unit test reports
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: unit-test-reports
+          path: |
+            unit-tests.log
+            **/target/surefire-reports/**
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # 3. Integration tests. Requires Docker for Testcontainers.
+  #    Deliberately a separate job: if this is the only red job, the Java compiles
+  #    and the logic passes, and the problem is Docker/Kafka/the environment.
+  # ---------------------------------------------------------------------------
+  integration-tests:
+    name: Integration tests (Testcontainers)
+    runs-on: ubuntu-latest
+    needs: compile
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      # ubuntu-latest runners ship with Docker already running. Failing loudly here rather than
+      # inside a Testcontainers stack trace makes the cause obvious.
+      - name: Verify Docker is available
+        run: |
+          docker version
+          docker info --format 'Docker OK: {{.ServerVersion}}'
+
+      # Pre-pulling makes the first container start fast and turns a registry outage into an
+      # obvious, clearly-labelled failure rather than a confusing Testcontainers timeout.
+      - name: Pre-pull Kafka image
+        run: docker pull apache/kafka:4.1.2
+
+      - name: Run integration tests
+        env:
+          # Testcontainers' own startup checks are redundant on a GitHub runner and cost time.
+          TESTCONTAINERS_RYUK_DISABLED: "false"
+          TESTCONTAINERS_CHECKS_DISABLE: "true"
+        run: mvn ${{ env.MAVEN_ARGS }} verify -DskipITs=false 2>&1 | tee integration-tests.log
+
+      - name: Publish integration test report
+        uses: mikepenz/action-junit-report@v5
+        if: always()
+        with:
+          report_paths: "**/target/failsafe-reports/TEST-*.xml"
+          check_name: Integration test results
+          fail_on_failure: false
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          mkdir -p container-logs
+          docker ps -a > container-logs/docker-ps.txt 2>&1 || true
+          for id in $(docker ps -aq); do
+            docker logs "$id" > "container-logs/$id.log" 2>&1 || true
+          done
+
+      - name: Upload integration test reports
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: integration-test-reports
+          path: |
+            integration-tests.log
+            container-logs/**
+            **/target/failsafe-reports/**
+            **/target/surefire-reports/**
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # 4. Package. Proves the shade and Spring Boot repackage configuration works,
+  #    which plain `compile` and `test` never exercise.
+  # ---------------------------------------------------------------------------
+  build-artifacts:
+    name: Package jars
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Package
+        run: mvn ${{ env.MAVEN_ARGS }} package -DskipTests -DskipITs=true 2>&1 | tee package.log
+
+      # A shaded jar with no Main-Class, or one that silently dropped its
+      # META-INF/services entries, still "builds". Assert the manifest is right.
+      - name: Verify shaded jars
+        run: |
+          set -euo pipefail
+
+          producer_jar=$(ls event-producer/target/event-producer-*.jar | grep -v original | head -1)
+          streaming_jar=$(ls streaming-job/target/streaming-job-*.jar | grep -v original | head -1)
+
+          echo "Producer jar:  $producer_jar"
+          echo "Streaming jar: $streaming_jar"
+
+          check_main_class() {
+            jar="$1"; expected="$2"
+            actual=$(unzip -p "$jar" META-INF/MANIFEST.MF | tr -d '\r' | awk -F': ' '/^Main-Class/{print $2}')
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::$jar has Main-Class '$actual', expected '$expected'"
+              exit 1
+            fi
+            echo "OK: $jar Main-Class=$actual"
+          }
+
+          check_main_class "$producer_jar"  "com.analytics.producer.EventProducerApp"
+          check_main_class "$streaming_jar" "com.analytics.streaming.StreamingJob"
+
+          # Spark must not be bundled: those dependencies are `provided` so the runtime supplies
+          # them. If this fires, a Spark dependency lost its `provided` scope.
+          if unzip -l "$streaming_jar" | grep -q 'org/apache/spark/sql/SparkSession.class'; then
+            echo "::error::Spark classes were bundled into the streaming uber-jar. Check that the Spark dependencies are still scope=provided."
+            exit 1
+          fi
+          echo "OK: streaming jar does not bundle Spark"
+
+          # The shared model must be bundled.
+          if ! unzip -l "$streaming_jar" | grep -q 'com/analytics/common/OrderEvent.class'; then
+            echo "::error::streaming jar is missing the common module classes"
+            exit 1
+          fi
+          echo "OK: streaming jar bundles the common model"
+
+      - name: Confirm the producer jar actually runs
+        run: |
+          producer_jar=$(ls event-producer/target/event-producer-*.jar | grep -v original | head -1)
+          # --help exits before touching Kafka, so this is a real end-to-end check that the
+          # uber-jar's manifest, classpath and merged service files are all intact.
+          java -jar "$producer_jar" --help
+
+      - name: Upload jars
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: jars
+          path: |
+            */target/*.jar
+            !*/target/original-*.jar
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload build log on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: package-logs
+          path: |
+            package.log
+            **/target/*.txt
+          retention-days: 14
+          if-no-files-found: warn

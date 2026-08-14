@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.analytics</groupId>
+  <artifactId>real-time-analytics-platform</artifactId>
+  <version>1.0.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+
+  <name>Real-Time E-Commerce Analytics Platform</name>
+  <description>Kafka to Spark Structured Streaming to Redis/Hive, served by a Spring Boot REST/WebSocket API.</description>
+
+  <developers>
+    <developer>
+      <id>Artic853</id>
+      <name>Shreya Kumari</name>
+      <url>https://github.com/Artic853</url>
+    </developer>
+  </developers>
+
+  <licenses>
+    <license>
+      <name>MIT License</name>
+      <url>https://opensource.org/licenses/MIT</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <modules>
+    <module>common</module>
+    <module>event-producer</module>
+    <module>streaming-job</module>
+    <module>analytics-api</module>
+  </modules>
+
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+    <java.version>21</java.version>
+    <maven.compiler.release>21</maven.compiler.release>
+
+    <!--
+      Every version below was verified to exist on repo1.maven.org on 2026-08-14.
+      See docs/VERSIONS.md for the verification table. Do not bump a version here
+      without re-checking the directory listing on Maven Central first: this project
+      is developed in an environment that cannot resolve dependencies locally, so an
+      invented version number is only discovered in CI.
+    -->
+    <spark.version>4.2.0</spark.version>
+    <scala.binary.version>2.13</scala.binary.version>
+    <!--
+      Deliberately NOT named `kafka.version`: spring-boot-dependencies defines a
+      property of that name, and reusing it invites confusion about which value wins.
+    -->
+    <kafka.clients.version>4.1.2</kafka.clients.version>
+    <hive.version>4.2.0</hive.version>
+    <spring.boot.version>4.1.0</spring.boot.version>
+    <testcontainers.version>2.0.5</testcontainers.version>
+    <!--
+      Jackson 2 is used ONLY by event-producer and by the Spark runtime. The Spring
+      Boot 4 API uses Jackson 3 (group tools.jackson), managed by spring-boot-dependencies.
+      The two never meet on a single classpath. See docs/EVENT_SCHEMA.md.
+    -->
+    <jackson2.version>2.21.4</jackson2.version>
+
+    <!-- Build plugins -->
+    <maven.compiler.plugin.version>3.15.0</maven.compiler.plugin.version>
+    <maven.surefire.plugin.version>3.5.6</maven.surefire.plugin.version>
+    <maven.failsafe.plugin.version>3.5.6</maven.failsafe.plugin.version>
+    <maven.shade.plugin.version>3.6.2</maven.shade.plugin.version>
+
+    <!--
+      Integration tests (*IT.java) are skipped by default so that a plain `mvn verify`
+      never depends on a Docker daemon. CI turns them on with -DskipITs=false in a
+      dedicated job, which keeps a Testcontainers/Docker failure clearly distinct from
+      a compilation failure.
+    -->
+    <skipITs>true</skipITs>
+  </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <!--
+        ORDER MATTERS. Maven resolves dependencyManagement on a first-declaration-wins
+        basis and expands imported BOMs in place. The explicit pins below are declared
+        BEFORE the BOM imports so they deterministically win over anything the imported
+        BOMs would otherwise manage (spring-boot-dependencies, for example, manages a
+        different Kafka version than the one this project targets).
+      -->
+
+      <!-- Internal modules -->
+      <dependency>
+        <groupId>com.analytics</groupId>
+        <artifactId>common</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+
+      <!-- Kafka: pinned to the 4.1.x line, KRaft-era client. -->
+      <dependency>
+        <groupId>org.apache.kafka</groupId>
+        <artifactId>kafka-clients</artifactId>
+        <version>${kafka.clients.version}</version>
+      </dependency>
+
+      <!-- Apache Spark 4.2.0, Scala 2.13 artifacts. Structured Streaming only. -->
+      <dependency>
+        <groupId>org.apache.spark</groupId>
+        <artifactId>spark-core_${scala.binary.version}</artifactId>
+        <version>${spark.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.spark</groupId>
+        <artifactId>spark-sql_${scala.binary.version}</artifactId>
+        <version>${spark.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.spark</groupId>
+        <artifactId>spark-sql-kafka-0-10_${scala.binary.version}</artifactId>
+        <version>${spark.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.spark</groupId>
+        <artifactId>spark-hive_${scala.binary.version}</artifactId>
+        <version>${spark.version}</version>
+      </dependency>
+
+      <!-- Hive JDBC for the batch query path served by the API. -->
+      <dependency>
+        <groupId>org.apache.hive</groupId>
+        <artifactId>hive-jdbc</artifactId>
+        <version>${hive.version}</version>
+      </dependency>
+
+      <!-- Jackson 2, for event-producer only. -->
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-databind</artifactId>
+        <version>${jackson2.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.fasterxml.jackson.datatype</groupId>
+        <artifactId>jackson-datatype-jsr310</artifactId>
+        <version>${jackson2.version}</version>
+      </dependency>
+
+      <!-- BOM imports, expanded after the explicit pins above. -->
+      <dependency>
+        <groupId>org.testcontainers</groupId>
+        <artifactId>testcontainers-bom</artifactId>
+        <version>${testcontainers.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-dependencies</artifactId>
+        <version>${spring.boot.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-compiler-plugin</artifactId>
+          <version>${maven.compiler.plugin.version}</version>
+          <configuration>
+            <release>${maven.compiler.release}</release>
+            <compilerArgs>
+              <arg>-parameters</arg>
+            </compilerArgs>
+          </configuration>
+        </plugin>
+
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-surefire-plugin</artifactId>
+          <version>${maven.surefire.plugin.version}</version>
+          <configuration>
+            <!-- Unit tests only. Integration tests are *IT and belong to failsafe. -->
+            <excludes>
+              <exclude>**/*IT.java</exclude>
+            </excludes>
+          </configuration>
+        </plugin>
+
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-failsafe-plugin</artifactId>
+          <version>${maven.failsafe.plugin.version}</version>
+          <configuration>
+            <skipITs>${skipITs}</skipITs>
+          </configuration>
+          <executions>
+            <execution>
+              <goals>
+                <goal>integration-test</goal>
+                <goal>verify</goal>
+              </goals>
+            </execution>
+          </executions>
+        </plugin>
+
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-shade-plugin</artifactId>
+          <version>${maven.shade.plugin.version}</version>
+        </plugin>
+
+        <plugin>
+          <groupId>org.springframework.boot</groupId>
+          <artifactId>spring-boot-maven-plugin</artifactId>
+          <version>${spring.boot.version}</version>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+</project>

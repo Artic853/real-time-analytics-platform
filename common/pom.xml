@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>com.analytics</groupId>
+    <artifactId>real-time-analytics-platform</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+  </parent>
+
+  <artifactId>common</artifactId>
+  <name>common</name>
+  <description>Shared, serialization-framework-neutral event and metric model.</description>
+
+  <!--
+    DELIBERATE DESIGN DECISION: this module has ZERO compile-scope dependencies.
+
+    `common` is consumed by two modules whose classpaths are mutually incompatible:
+
+      * streaming-job  -> Apache Spark 4.2.0, which brings Jackson 2
+                          (group com.fasterxml.jackson).
+      * analytics-api  -> Spring Boot 4.1, which uses Jackson 3
+                          (group tools.jackson) as its preferred JSON binding.
+
+    Jackson 2 and Jackson 3 use different group IDs AND different package names, so
+    they can technically coexist, but any annotation this module placed on a model
+    class would hard-bind it to one of them and drag that Jackson onto BOTH
+    classpaths. That is how you end up with a NoClassDefFoundError at runtime on
+    whichever side did not want it, or a silently-shaded second Jackson in the
+    uber-jar.
+
+    So: plain records, no annotations, no Lombok, no logging facade, nothing. The
+    JSON wire format is specified once in docs/EVENT_SCHEMA.md and each consumer does
+    its own binding against that document. The document is the contract, not this
+    module's bytecode.
+
+    Lombok is intentionally absent as well: hand-written accessors that provably
+    compile beat generated ones that cannot be verified in this project's build
+    environment. Records make the boilerplate a non-issue anyway.
+
+    Test-scope dependencies are fine, because they never reach a consumer's classpath.
+  -->
+
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
