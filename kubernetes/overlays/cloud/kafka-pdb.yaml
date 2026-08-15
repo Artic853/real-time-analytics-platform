@@ -1,0 +1,30 @@
+# Disruption budget for the three-broker Kafka cluster in this overlay.
+#
+# It is not in the base because a budget over a single broker is meaningless: minAvailable: 1
+# blocks every voluntary eviction forever, and minAvailable: 0 permits every one. Neither is worth
+# an object; both are worse than having none.
+#
+# With three brokers, minAvailable: 2 means a node drain can take one broker and must wait for it
+# to come back before taking another.
+#
+# What this does NOT give you, and it matters: a PDB counts pods that are Ready, and a Kafka
+# broker becomes Ready as soon as it can answer a metadata request -- which is long before its
+# partitions have finished catching up with the leaders. So a drain can legally proceed to the
+# second broker while partitions from the first are still under-replicated, and with
+# min.insync.replicas=2 that is a write outage, or worse.
+#
+# Closing that gap requires the drain to wait on under-replicated partition count, not on pod
+# readiness. Strimzi does exactly that. This budget narrows the window; it does not close it.
+# See the header of kubernetes/base/kafka.yaml.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kafka
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kafka

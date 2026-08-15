@@ -1,0 +1,133 @@
+# Redis: the hot windowed metrics store.
+#
+# A StatefulSet with a PVC rather than a Deployment with emptyDir, for one reason that is not
+# durability: the streaming job writes `metrics:*` keys with a one hour TTL, and the API's
+# lookback window reads back over 30 minutes of them. A Redis that loses its dataset on every
+# reschedule gives the dashboard a blank half hour each time, which reads as "the pipeline is
+# broken" rather than "Redis moved nodes".
+#
+# It is still not a durable store and is not treated as one anywhere in this system. Everything in
+# it is derived, has a TTL, and can be recomputed from Kafka or from the Hive archive. That is why
+# a single replica with no failover is an acceptable design here and would not be for a database.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: cache
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        # uid 999 is the `redis` user in the official image. It is set explicitly because that
+        # image's own USER is root -- the entrypoint drops privileges with gosu at runtime, which
+        # runAsNonRoot rejects before the entrypoint ever runs.
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:7.4.10-alpine
+          imagePullPolicy: IfNotPresent
+          args:
+            - redis-server
+            # AOF on, RDB snapshot as a second line. Neither is load-bearing (see the header), but
+            # an append-only file makes a restart resume with the last few seconds intact instead
+            # of with whatever the last snapshot happened to hold.
+            - --appendonly
+            - "yes"
+            - --save
+            - "60 1"
+            # Keyspace notifications: the API subscribes to __keyevent@0__:set to push updates to
+            # the dashboard the moment the job writes a key. Set here rather than left to the
+            # API's CONFIG SET attempt, so the feature does not depend on the API having
+            # permission to reconfigure the server it connects to.
+            #   K = keyspace events, E = keyevent events, A = all classes except "m"
+            - --notify-keyspace-events
+            - "KEA"
+            # A hard cap plus an eviction policy, because the alternative to evicting is the OOM
+            # killer, and a pod restart loses everything rather than the oldest thing. allkeys-lru
+            # is correct here specifically because every key already carries a TTL and nothing in
+            # the dataset is irreplaceable.
+            - --maxmemory
+            - "768mb"
+            - --maxmemory-policy
+            - allkeys-lru
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              # Comfortably above maxmemory: Redis accounts its own dataset, not fragmentation,
+              # copy-on-write during a background save, or client output buffers. A limit equal to
+              # maxmemory is a pod that gets OOM-killed during its first BGSAVE.
+              memory: "1Gi"
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            # PING, not a TCP connect. Redis accepts connections while it is still loading the AOF
+            # into memory and answers -LOADING to commands; PING fails in that state, a TCP check
+            # does not, and a client routed there gets errors instead of waiting.
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi

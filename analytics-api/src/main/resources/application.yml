@@ -7,6 +7,10 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      # The logical database. It is echoed into analytics.websocket.redis-database below,
+      # because the keyspace notification channel embeds it (__keyevent@<db>__:set) and the two
+      # silently diverging means a dashboard that connects, says "live", and never updates.
+      database: ${REDIS_DATABASE:0}
       timeout: 2s
       lettuce:
         pool:
@@ -32,19 +36,91 @@ management:
       probes:
         enabled: true
       show-details: when-authorized
+      # Readiness decides whether a pod receives traffic. It deliberately contains the hot path and
+      # not Hive: a pod that can still serve the live dashboard must stay in the load balancer when
+      # the warehouse is down. Liveness contains neither backend, because no backend outage is fixed
+      # by killing this process.
+      group:
+        readiness:
+          include: readinessState,hotMetrics
+        liveness:
+          include: livenessState
+  health:
+    # DEGRADED is this API's word for "I am working, my upstream is not". It exists so that a Hive
+    # outage does not report the whole service as down. Two settings make it behave:
+    #
+    #   status.order        places it between UP and OUT_OF_SERVICE, so an aggregate containing one
+    #                       DEGRADED contributor resolves to DEGRADED rather than to UP.
+    #   status.http-mapping maps it to 200, so the compose and Kubernetes healthchecks that poll
+    #                       /actuator/health keep passing while the batch path is unavailable.
+    #                       Restarting this container would not restart HiveServer2.
+    status:
+      order: DOWN,OUT_OF_SERVICE,DEGRADED,UNKNOWN,UP
+      http-mapping:
+        DEGRADED: 200
+        DOWN: 503
+        OUT_OF_SERVICE: 503
 
-# Hive JDBC settings for the batch query path. Consumed by the API agent's implementation.
 analytics:
   hive:
+    # Set analytics.hive.enabled=false to run the API with the realtime half only. That reports
+    # DISABLED on the batch endpoints, which is a different and more useful answer than UNAVAILABLE.
+    enabled: ${HIVE_ENABLED:true}
     jdbc-url: ${HIVE_JDBC_URL:jdbc:hive2://localhost:10000/default}
     username: ${HIVE_USER:hive}
     password: ${HIVE_PASSWORD:}
+    # Tables written by the streaming job. Must match RAW_EVENTS_TABLE / METRICS_TABLE and DATABASE
+    # in streaming-job's JobConfig, whose defaults are analytics.raw_events and
+    # analytics.windowed_metrics.
+    raw-events-table: ${HIVE_RAW_EVENTS_TABLE:analytics.raw_events}
+    metrics-table: ${HIVE_METRICS_TABLE:analytics.windowed_metrics}
     query-timeout-seconds: 30
+    connection-timeout-millis: 5000
+    # Each pooled connection is a HiveServer2 session holding cluster-side resources, so the pool is
+    # small and holds nothing idle.
+    pool-max-size: 4
+    idle-timeout-millis: 60000
+    max-lifetime-millis: 900000
+    # Explicit because Hive's driver does not implement Connection.isValid usefully; without it the
+    # pool hands out connections whose HiveServer2 session has already been reaped.
+    validation-query: SELECT 1
+    max-rows: 500
+    # Short on purpose: the batch tables are written by a streaming query on a 60s trigger, so a
+    # longer TTL hides new data and a shorter one lets a page refresh re-run a warehouse scan.
+    cache-ttl-seconds: 60
+    cache-max-entries: 128
+
   metrics:
-    # Must match the window size the Spark job aggregates on.
+    # Must match the window size the Spark job aggregates on (WINDOW_DURATION).
     window-seconds: 60
-    # How long a Redis metric key is considered fresh before the API reports it as stale.
+    # How long a Redis metric key is considered fresh before the API reports it as stale. Measured
+    # from generatedAt, not from the window boundary.
     staleness-threshold-seconds: 180
+    default-lookback-minutes: 30
+    max-lookback-minutes: 720
+    # SCAN, never KEYS. count is a per-iteration hint; scan-max-keys is the hard cap that keeps one
+    # HTTP request from turning into an unbounded number of Redis round trips.
+    scan-count: 512
+    scan-max-keys: 20000
+    fetch-batch-size: 256
+
+  websocket:
+    path: /ws/metrics
+    # Empty means same-origin only. The dashboard is served by this application, so it needs no
+    # entry here; a WebSocket endpoint is not protected by CORS preflight, so widening this is a
+    # deliberate deployment decision.
+    allowed-origins: ${WS_ALLOWED_ORIGINS:}
+    # Try CONFIG SET notify-keyspace-events at startup. Set false for a managed Redis where CONFIG
+    # is disabled, so the service goes straight to polling instead of logging a failure every boot.
+    keyspace-notifications: ${WS_KEYSPACE_NOTIFICATIONS:true}
+    redis-database: ${REDIS_DATABASE:0}
+    poll-interval-millis: 2000
+    flush-interval-millis: 500
+    heartbeat-interval-millis: 20000
+    send-time-limit-millis: 5000
+    buffer-size-limit-bytes: 262144
+    max-sessions: 200
+    max-pending-keys-per-session: 2000
 
 logging:
   level:

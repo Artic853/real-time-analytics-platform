@@ -1,0 +1,113 @@
+# event-producer: synthetic e-commerce traffic.
+#
+# This is the one component that is not part of the system being demonstrated -- it is the load.
+# In a real deployment it would not exist; the events would come from the actual storefront. It is
+# a Deployment rather than a Job because DURATION_SECONDS=0 means "run until interrupted", and a
+# Deployment is the right controller for a process with no end.
+#
+# ---------------------------------------------------------------------------
+# On the probes below, honestly.
+# ---------------------------------------------------------------------------
+# This process has no listening socket and no health endpoint. There is nothing to httpGet and
+# nothing to connect a tcpSocket to. The exec probes below read PID 1's command line out of /proc
+# and check it is still the producer JVM. That is a real check -- it catches a JVM that has exited
+# and left the container alive, and it needs no extra tooling in the image -- but it is worth
+# being precise about what it does not catch: a producer that is running, connected, and silently
+# failing to publish (broker rejecting, topic gone, backpressure) passes it.
+#
+# The correct fix is a health endpoint in EventProducerApp that reports the last successful send,
+# and a readiness probe against it. That is a change to the Java, which this layer does not own.
+# Until then, the signal that this component is healthy is Kafka's own inbound rate and the
+# streaming job's inputRowsPerSecond, both of which are covered in docs/RUNBOOK.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-producer
+  labels:
+    app.kubernetes.io/name: event-producer
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  # One. Scaling this Deployment does not produce 2x events at a controlled rate, it produces two
+  # independent generators each running their own burst schedule, which makes the anomaly the
+  # detector is supposed to find arrive twice at slightly different times. Raise EVENTS_PER_SECOND
+  # instead.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: event-producer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: event-producer
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: load-generator
+    spec:
+      serviceAccountName: event-producer
+      automountServiceAccountToken: false
+      # The producer batches and compresses (lz4) before sending. A SIGKILL mid-batch loses
+      # whatever is buffered; 30s is more than the linger and delivery timeouts need.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: event-producer
+          image: rt-analytics/event-producer:1.0.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: event-producer-config
+            - configMapRef:
+                name: analytics-endpoints
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          livenessProbe:
+            # /proc/1/cmdline is the java command line, because the image's ENTRYPOINT is exec
+            # form and the JVM is therefore PID 1. No procps, no pgrep, no extra packages.
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - grep -q EventProducerApp /proc/1/cmdline
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            # Identical to liveness, and that identity is the admission that this component has no
+            # meaningful readiness signal. It is here because nothing routes traffic to this pod,
+            # so readiness only affects rollout gating -- see the header for the real fix.
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - grep -q EventProducerApp /proc/1/cmdline
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

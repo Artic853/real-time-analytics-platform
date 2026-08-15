@@ -1,0 +1,272 @@
+# Cloud overlay: a real multi-node cluster with a real storage class and a registry.
+#
+#   kubectl apply -k kubernetes/overlays/cloud
+#
+# ---------------------------------------------------------------------------
+# READ BEFORE USING. This overlay has never been applied to any cluster.
+# ---------------------------------------------------------------------------
+# Three things in it are placeholders that WILL be wrong for your cluster, and two of them fail
+# silently rather than loudly:
+#
+#   * `newName` on the images points at ghcr.io/artic853/... Nothing has been pushed there. This
+#     fails loudly (ImagePullBackOff), which is the good case.
+#   * `storageClassName` is set to `standard-rwo` and `standard-rwx`. Those are GKE's names. On
+#     EKS they are `gp3` and `efs-sc`; on AKS, `managed-csi` and `azurefile-csi`. A wrong name
+#     leaves PVCs Pending forever with an event you have to go looking for.
+#   * The warehouse is still a PVC. On any real cloud it should be object storage instead -- see
+#     the block at the bottom of this file.
+#
+# Change all three before applying. They are left as visible placeholders rather than omitted,
+# because an overlay that quietly inherits the base's defaults is one you forget to configure.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rt-analytics
+
+resources:
+  - ../../base
+  # Only meaningful once Kafka has more than one broker, which is why it lives here and not in
+  # the base.
+  - kafka-pdb.yaml
+
+images:
+  - name: rt-analytics/analytics-api
+    newName: ghcr.io/artic853/rt-analytics-api
+    # A version tag, not `latest`, and ideally replaced by CI with an immutable digest:
+    #   images: [{name: ..., digest: "sha256:..."}]
+    # A moving tag on a rolling update means two replicas can run different code with no record
+    # of which is which.
+    newTag: "1.0.0"
+  - name: rt-analytics/event-producer
+    newName: ghcr.io/artic853/rt-analytics-event-producer
+    newTag: "1.0.0"
+  - name: rt-analytics/streaming-job
+    newName: ghcr.io/artic853/rt-analytics-streaming-job
+    newTag: "1.0.0"
+
+patches:
+  # -------------------------------------------------------------------------
+  # Storage classes. Replace the names.
+  # -------------------------------------------------------------------------
+  - target:
+      kind: PersistentVolumeClaim
+      name: warehouse
+    patch: |
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: warehouse
+      spec:
+        storageClassName: standard-rwx
+        resources:
+          requests:
+            storage: 100Gi
+
+  - target:
+      kind: PersistentVolumeClaim
+      name: spark-checkpoints
+    patch: |
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: spark-checkpoints
+      spec:
+        storageClassName: standard-rwx
+        resources:
+          requests:
+            storage: 20Gi
+
+  # -------------------------------------------------------------------------
+  # Kafka: three brokers.
+  #
+  # NOTE that replicas and KAFKA_CLUSTER_SIZE are changed together. The entrypoint builds the
+  # KRaft controller quorum voter list from KAFKA_CLUSTER_SIZE, so changing only `replicas` gives
+  # you three brokers that each believe the quorum has one voter, and changing only the env var
+  # gives you brokers waiting for peers that will never exist.
+  #
+  # This is exactly the class of coupling that made Strimzi the recommendation in kafka.yaml. If
+  # you are reading this because you are about to run three brokers in production, read that
+  # comment first.
+  # -------------------------------------------------------------------------
+  - target:
+      kind: StatefulSet
+      name: kafka
+    patch: |
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: kafka
+      spec:
+        replicas: 3
+        template:
+          spec:
+            # Do not put all three brokers on one node. Required, not preferred: a "preferred"
+            # rule that cannot be satisfied schedules anyway, and three brokers on one node is a
+            # cluster with a replication factor of three and a failure domain of one.
+            affinity:
+              podAntiAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: kafka
+                    topologyKey: kubernetes.io/hostname
+            containers:
+              - name: kafka
+                env:
+                  - name: KAFKA_CLUSTER_SIZE
+                    value: "3"
+                  - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+                    value: "3"
+                  - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+                    value: "3"
+                  # 2, so a single broker loss does not stop writes but a second does. With 3
+                  # replicas this is the only value that is both available and safe.
+                  - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+                    value: "2"
+                  - name: KAFKA_DEFAULT_REPLICATION_FACTOR
+                    value: "3"
+                  - name: KAFKA_MIN_INSYNC_REPLICAS
+                    value: "2"
+                  # Off. Auto-created topics get the broker defaults, which is how a topic ends up
+                  # with the wrong partition count and nobody notices until it is full of data.
+                  - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
+                    value: "false"
+                  - name: KAFKA_NUM_PARTITIONS
+                    value: "6"
+                resources:
+                  requests:
+                    cpu: "1"
+                    memory: "4Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "8Gi"
+
+  # -------------------------------------------------------------------------
+  # More executors. Kafka now has 6 partitions, and docs/STREAMING.md is explicit that partitions
+  # cap useful parallelism: 4 executors x 1 core against 6 partitions leaves headroom without
+  # paying for cores that cannot be fed.
+  # -------------------------------------------------------------------------
+  - target:
+      group: sparkoperator.k8s.io
+      kind: SparkApplication
+      name: streaming-job
+    patch: |
+      apiVersion: sparkoperator.k8s.io/v1beta2
+      kind: SparkApplication
+      metadata:
+        name: streaming-job
+      spec:
+        driver:
+          cores: 2
+          coreLimit: "2500m"
+          memory: "4g"
+          memoryOverhead: "1g"
+        executor:
+          instances: 4
+          cores: 2
+          coreLimit: "2500m"
+          memory: "4g"
+          memoryOverhead: "1g"
+
+  - target:
+      kind: ConfigMap
+      name: streaming-job-config
+    patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: streaming-job-config
+      data:
+        # Shuffle partitions scale with executor cores, not with data volume: 4 executors x 2
+        # cores = 8 slots, and 16 gives two waves per stage, which keeps stragglers from idling
+        # the whole stage. The base's 8 assumed 2 single-core executors.
+        SHUFFLE_PARTITIONS: "16"
+        KAFKA_MAX_OFFSETS_PER_TRIGGER: "500000"
+        # RocksDB. docs/STREAMING.md: worth switching to when open windows x dimension values
+        # gets large, pointless overhead when it does not. At 6 partitions and a multi-tenant
+        # cluster it is worth it; the JVM state store keeps every open window on the heap.
+        STATE_STORE_PROVIDER: "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+
+  - target:
+      kind: Deployment
+      name: analytics-api
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: analytics-api
+      spec:
+        replicas: 3
+        template:
+          spec:
+            # Preferred, not required: this one CAN be satisfied by scaling down to fewer nodes
+            # than replicas, and refusing to schedule an API replica is worse than co-locating it.
+            affinity:
+              podAntiAffinity:
+                preferredDuringSchedulingIgnoredDuringExecution:
+                  - weight: 100
+                    podAffinityTerm:
+                      labelSelector:
+                        matchLabels:
+                          app.kubernetes.io/name: analytics-api
+                      topologyKey: kubernetes.io/hostname
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: analytics-api
+    patch: |
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: analytics-api
+      spec:
+        minReplicas: 3
+        maxReplicas: 12
+
+  - target:
+      kind: PodDisruptionBudget
+      name: analytics-api
+    patch: |
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: analytics-api
+      spec:
+        minAvailable: 2
+
+# ---------------------------------------------------------------------------
+# The warehouse should not be a PVC here.
+#
+# A shared filesystem PVC (EFS, Filestore, Azure Files) works and is what the base assumes, but it
+# is the wrong storage for an append-only columnar archive:
+#
+#   * Cost. Shared-filesystem storage is several times the price of object storage per GB, and
+#     this table grows forever.
+#   * Small files. docs/STREAMING.md computes ~1,440 batches/day x 5 region partitions. That file
+#     count is fine on object storage and is a metadata problem on NFS.
+#   * Independence. The warehouse outliving the cluster is the entire point of the archive, and a
+#     PVC does not.
+#
+# The change is configuration, not code. Set on the SparkApplication:
+#
+#   sparkConf:
+#     spark.hadoop.fs.s3a.impl: org.apache.hadoop.fs.s3a.S3AFileSystem
+#     spark.hadoop.fs.s3a.aws.credentials.provider: >-
+#       software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider
+#
+# and in the ConfigMap:
+#
+#   WAREHOUSE_LOCATION: "s3a://your-bucket/warehouse"
+#   DEAD_LETTER_LOCATION: "s3a://your-bucket/dead-letter"
+#   CHECKPOINT_LOCATION: "s3a://your-bucket/checkpoints/rt-analytics"
+#
+# Both env vars are read by JobConfig and both are already paths, not local paths, so nothing in
+# the Java changes. Credentials should come from IRSA / Workload Identity / a managed identity --
+# a pod identity the cluster projects, not a key in the Secret.
+#
+# One caveat that is not optional: S3's consistency model made checkpointing on S3A unsafe for
+# years, and while S3 is now strongly consistent, the rename-based commit path is still slow and
+# non-atomic. If the checkpoint goes to object storage, use a committer that does not rely on
+# rename, or leave the checkpoint on a PVC and move only the warehouse. That is a real decision
+# with a real trade-off; it is left here as a decision rather than a default.
+# ---------------------------------------------------------------------------

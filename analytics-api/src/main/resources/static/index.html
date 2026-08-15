@@ -1,0 +1,1509 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Real-Time E-Commerce Analytics — live dashboard</title>
+  <link rel="icon" href='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="%232a78d6"/><g fill="%23fff"><rect x="6" y="17" width="4" height="9" rx="1.2"/><rect x="14" y="11" width="4" height="15" rx="1.2"/><rect x="22" y="6" width="4" height="20" rx="1.2"/></g></svg>'>
+<meta name="description" content="Live windowed metrics from a Kafka to Spark Structured Streaming to Redis pipeline, served by a Spring Boot API.">
+<style>
+/* ------------------------------------------------------------------
+   Design tokens. Light is the default; dark is selected by BOTH the OS
+   preference and an explicit [data-theme] toggle, so a visitor can override
+   their system setting without the two fighting each other.
+   ------------------------------------------------------------------ */
+.viz-root {
+  color-scheme: light;
+  --surface-0:      #ffffff;
+  --surface-1:      #fcfcfb;
+  --surface-2:      #f0efec;
+  --border:         #e2e1dc;
+  --text-primary:   #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted:     #86847d;
+  --series-1:       #2a78d6;
+  --series-2:       #eb6834;
+  --series-3:       #1baf7a;
+  --series-4:       #eda100;
+  --series-5:       #e87ba4;
+  --good:           #008300;
+  --warning:        #eda100;
+  --critical:       #e34948;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #262624;
+    --border: #383835;
+    --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #8f8e85;
+    --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70;
+    --series-4: #c98500; --series-5: #d55181;
+    --good: #008300; --warning: #c98500; --critical: #e66767;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #262624;
+  --border: #383835;
+  --text-primary: #ffffff; --text-secondary: #c3c2b7; --text-muted: #8f8e85;
+  --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70;
+  --series-4: #c98500; --series-5: #d55181;
+  --good: #008300; --warning: #c98500; --critical: #e66767;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--surface-0);
+  color: var(--text-primary);
+}
+.viz-root {
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--surface-0);
+  color: var(--text-primary);
+  min-height: 100vh;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.wrap { max-width: 1200px; margin: 0 auto; padding: 24px; }
+
+.mono, .num {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- header ---------------- */
+header.app {
+  display: flex; flex-wrap: wrap; gap: 16px;
+  align-items: flex-start; justify-content: space-between;
+  padding-bottom: 20px; margin-bottom: 20px;
+  border-bottom: 1px solid var(--border);
+}
+header.app h1 { font-size: 20px; line-height: 1.25; margin: 0 0 4px; letter-spacing: -0.01em; }
+header.app p.tagline { margin: 0; color: var(--text-secondary); font-size: 14px; max-width: 62ch; }
+.header-right { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.header-links { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 13px; }
+.header-links a { color: var(--text-secondary); text-decoration: none; border-bottom: 1px solid var(--border); padding-bottom: 1px; }
+.header-links a:hover { color: var(--text-primary); border-color: var(--text-muted); }
+.sep { color: var(--text-muted); }
+
+button {
+  font: inherit; cursor: pointer;
+  background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 10px; font-size: 13px;
+}
+button:hover { background: var(--surface-2); }
+button:focus-visible, a:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--series-1); outline-offset: 2px;
+}
+button[aria-pressed="true"] { background: var(--surface-2); border-color: var(--text-muted); }
+
+.badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--text-secondary);
+  border: 1px solid var(--border); border-radius: 999px;
+  padding: 4px 10px; background: var(--surface-1);
+}
+.badge .num { color: var(--text-primary); }
+
+/* ---------------- connection state ---------------- */
+.connbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-1); padding: 12px 16px; margin-bottom: 16px;
+}
+.conn-state { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+.dot { width: 10px; height: 10px; border-radius: 50%; flex: 0 0 auto; border: 1px solid rgba(0,0,0,0.15); }
+.dot.live { background: var(--good); }
+.dot.poll { background: var(--warning); }
+.dot.down { background: var(--critical); }
+.dot.idle { background: var(--text-muted); }
+.conn-detail { font-size: 13px; color: var(--text-secondary); flex: 1 1 260px; min-width: 0; }
+.conn-controls { display: flex; gap: 8px; align-items: center; }
+label.field { font-size: 13px; color: var(--text-secondary); display: inline-flex; gap: 6px; align-items: center; }
+select {
+  font: inherit; font-size: 13px; padding: 5px 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary);
+}
+
+/* ---------------- layout ---------------- */
+.grid { display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
+.card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  min-width: 0;
+}
+.col-12 { grid-column: span 12; }
+.col-8 { grid-column: span 8; }
+.col-4 { grid-column: span 4; }
+.col-6 { grid-column: span 6; }
+@media (max-width: 900px) {
+  .col-8, .col-4, .col-6 { grid-column: span 12; }
+}
+
+.card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+.card h2 { font-size: 15px; margin: 0; letter-spacing: -0.005em; }
+.card p.sub { margin: 2px 0 14px; font-size: 12.5px; color: var(--text-muted); }
+
+/* ---------------- stat tiles ---------------- */
+.tiles { display: grid; gap: 16px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 460px) { .tiles { grid-template-columns: 1fr; } }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+.tile .label { font-size: 12px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.tile .value { font-size: 26px; margin-top: 6px; color: var(--text-primary); font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+/* Deliberately NOT called .empty: that class carries a dashed border for the empty-state panels,
+   and reusing the name drew a stray box inside every stat tile. */
+.tile .value.nodata { color: var(--text-muted); font-size: 18px; }
+.tile .foot { font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
+
+/* ---------------- charts ---------------- */
+.chart-shell { position: relative; }
+svg.chart { display: block; width: 100%; overflow: visible; }
+svg.chart text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.tick text { fill: var(--text-muted); font-size: 11px; }
+.axis-line { stroke: var(--border); stroke-width: 1; }
+.grid-line { stroke: var(--border); stroke-width: 1; }
+.series-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.series-label { font-size: 11.5px; font-weight: 600; }
+.hit { fill: transparent; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0 0; padding: 0; list-style: none; }
+.legend li { display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-secondary); }
+.chip { width: 10px; height: 10px; border-radius: 3px; flex: 0 0 auto; }
+
+.tooltip {
+  position: absolute; pointer-events: none; z-index: 5;
+  background: var(--surface-0); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; font-size: 12.5px; min-width: 150px;
+  box-shadow: 0 6px 18px rgba(0,0,0,0.10);
+  opacity: 0; transition: opacity 90ms linear;
+}
+.tooltip.on { opacity: 1; }
+.tooltip .tt-title { color: var(--text-muted); font-size: 11.5px; margin-bottom: 5px; }
+.tooltip table { border-collapse: collapse; width: 100%; }
+.tooltip td { padding: 1px 0; font-size: 12.5px; }
+.tooltip td.v { text-align: right; padding-left: 12px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+
+/* ---------------- tables ---------------- */
+table.data { border-collapse: collapse; width: 100%; font-size: 13px; }
+table.data caption { text-align: left; color: var(--text-muted); font-size: 12px; padding-bottom: 8px; }
+table.data th, table.data td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--border); }
+table.data th { color: var(--text-secondary); font-weight: 600; font-size: 12px; }
+table.data td.n, table.data th.n { text-align: right; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+.table-wrap { max-height: 340px; overflow: auto; }
+[hidden] { display: none !important; }
+
+/* ---------------- alerts ---------------- */
+.alert-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow: auto; }
+.alert {
+  display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: baseline;
+  border: 1px solid var(--border); border-left-width: 3px; border-radius: 8px;
+  padding: 10px 12px; background: var(--surface-0);
+}
+.alert.critical { border-left-color: var(--critical); }
+.alert.warning  { border-left-color: var(--warning); }
+.alert.good     { border-left-color: var(--good); }
+.alert .tag {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px;
+  color: var(--text-primary); background: var(--surface-2); white-space: nowrap;
+}
+.alert .body { min-width: 0; }
+.alert .body .who { font-size: 13px; font-weight: 600; }
+.alert .body .why { font-size: 12.5px; color: var(--text-secondary); }
+.alert .when { font-size: 12px; color: var(--text-muted); white-space: nowrap; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+
+/* ---------------- empty / status ---------------- */
+.empty {
+  border: 1px dashed var(--border); border-radius: 10px;
+  padding: 22px 18px; text-align: left; color: var(--text-secondary);
+  background: var(--surface-0); font-size: 13.5px;
+}
+.empty strong { display: block; color: var(--text-primary); font-size: 14px; margin-bottom: 6px; }
+.empty code { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12.5px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+.empty ol { margin: 10px 0 0; padding-left: 20px; }
+.empty li { margin: 3px 0; }
+
+.status-line { font-size: 12.5px; color: var(--text-muted); margin-top: 12px; }
+.status-line .k { color: var(--text-secondary); }
+
+footer.app {
+  margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border);
+  font-size: 12.5px; color: var(--text-muted);
+}
+footer.app p { margin: 4px 0; }
+
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+</style>
+</head>
+<body>
+<div class="viz-root">
+<div class="wrap">
+
+  <header class="app">
+    <div>
+      <h1>Real-Time E-Commerce Analytics</h1>
+      <p class="tagline">
+        Windowed revenue, order volume and anomalies from a Kafka &rarr; Spark Structured Streaming
+        &rarr; Redis pipeline, pushed to this page over a WebSocket and served by the Spring Boot API
+        in this repository.
+      </p>
+    </div>
+    <div class="header-right">
+      <nav class="header-links" aria-label="Project links">
+        <a href="https://github.com/Artic853/real-time-analytics-platform">GitHub repo</a>
+        <span class="sep" aria-hidden="true">&middot;</span>
+        <a href="https://artic853.github.io">All projects</a>
+      </nav>
+      <span class="badge" id="usage-badge" hidden>
+        <span aria-hidden="true">&#128100;</span>
+        <span class="num" id="usage-count">0</span>
+        <span>visitors</span>
+      </span>
+      <button id="theme-toggle" type="button" aria-pressed="false">Dark theme</button>
+    </div>
+  </header>
+
+  <!-- connection state: honest at all times -->
+  <div class="connbar" role="status" aria-live="polite">
+    <span class="conn-state">
+      <span class="dot idle" id="conn-dot" aria-hidden="true"></span>
+      <span id="conn-label">Connecting&hellip;</span>
+    </span>
+    <span class="conn-detail" id="conn-detail">Opening the WebSocket to /ws/metrics.</span>
+    <span class="conn-controls">
+      <label class="field" for="lookback">Lookback
+        <select id="lookback">
+          <option value="15">15 min</option>
+          <option value="30" selected>30 min</option>
+          <option value="60">60 min</option>
+          <option value="180">3 hours</option>
+        </select>
+      </label>
+      <button id="refresh" type="button">Refresh</button>
+    </span>
+  </div>
+
+  <!-- KPI tiles -->
+  <section aria-labelledby="kpi-h" style="margin-bottom:16px;">
+    <h2 id="kpi-h" class="visually-hidden">Key figures</h2>
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <div class="grid">
+
+    <!-- revenue by category over time -->
+    <section class="card col-8" aria-labelledby="rev-h">
+      <div class="card-head">
+        <div>
+          <h2 id="rev-h">Revenue by category</h2>
+          <p class="sub" id="rev-sub">One line per category, summed per window. Single linear y-axis in currency.</p>
+        </div>
+        <button type="button" class="table-toggle" data-target="rev" aria-pressed="false">Table</button>
+      </div>
+      <div class="chart-shell" id="rev-shell">
+        <svg class="chart" id="rev-chart" role="img" aria-labelledby="rev-h"></svg>
+        <div class="tooltip" id="rev-tip" role="presentation"></div>
+      </div>
+      <ul class="legend" id="rev-legend"></ul>
+      <div id="rev-table" hidden></div>
+      <p class="status-line" id="rev-status"></p>
+    </section>
+
+    <!-- alerts -->
+    <section class="card col-4" aria-labelledby="alerts-h">
+      <div class="card-head">
+        <div>
+          <h2 id="alerts-h">Anomaly feed</h2>
+          <p class="sub">Windows the streaming job's detector flagged.</p>
+        </div>
+      </div>
+      <div id="alerts-body"></div>
+      <p class="status-line" id="alerts-status"></p>
+    </section>
+
+    <!-- order volume -->
+    <section class="card col-6" aria-labelledby="vol-h">
+      <div class="card-head">
+        <div>
+          <h2 id="vol-h">Order volume per window</h2>
+          <p class="sub" id="vol-sub">Revenue-bearing orders in each window, platform-wide.</p>
+        </div>
+        <button type="button" class="table-toggle" data-target="vol" aria-pressed="false">Table</button>
+      </div>
+      <div class="chart-shell" id="vol-shell">
+        <svg class="chart" id="vol-chart" role="img" aria-labelledby="vol-h"></svg>
+        <div class="tooltip" id="vol-tip" role="presentation"></div>
+      </div>
+      <ul class="legend" id="vol-legend"></ul>
+      <div id="vol-table" hidden></div>
+      <p class="status-line" id="vol-status"></p>
+    </section>
+
+    <!-- batch: top products -->
+    <section class="card col-6" aria-labelledby="top-h">
+      <div class="card-head">
+        <div>
+          <h2 id="top-h">Top products, last 24 hours</h2>
+          <p class="sub" id="top-sub">Batch query against Hive. Independent of the live path.</p>
+        </div>
+        <button type="button" class="table-toggle" data-target="top" aria-pressed="false">Table</button>
+      </div>
+      <div class="chart-shell" id="top-shell">
+        <svg class="chart" id="top-chart" role="img" aria-labelledby="top-h"></svg>
+        <div class="tooltip" id="top-tip" role="presentation"></div>
+      </div>
+      <div id="top-table" hidden></div>
+      <p class="status-line" id="top-status"></p>
+    </section>
+
+  </div>
+
+  <footer class="app">
+    <p id="provenance">
+      Every figure on this page is read live from the running API — Redis for the realtime panels,
+      Hive for the batch panel. Nothing is seeded, sampled or estimated. When a backend has no data
+      the panel says so instead of drawing a zero.
+    </p>
+    <p>
+      The event stream itself is <strong>simulated</strong>: <code>event-producer</code> generates
+      synthetic e-commerce events. The aggregation, storage and serving path is real.
+    </p>
+    <p id="build-line">Served by analytics-api &middot; <span id="server-time">&mdash;</span></p>
+  </footer>
+
+</div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* =================================================================
+     Constants and tiny helpers
+     ================================================================= */
+
+  var SERIES_VARS = ["--series-1", "--series-2", "--series-3", "--series-4", "--series-5"];
+  var OTHER_LABEL = "Other";
+  var MAX_NAMED_SERIES = 4;          // 4 named + "Other" keeps us inside the 5 palette slots
+  var POLL_INTERVAL_MS = 5000;
+  var WS_RETRY_BASE_MS = 1000;
+  var WS_RETRY_MAX_MS = 30000;
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    if (attrs) { for (var k in attrs) { if (attrs[k] !== null && attrs[k] !== undefined) node.setAttribute(k, attrs[k]); } }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function svg(tag, attrs, text) {
+    var node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) { for (var k in attrs) { if (attrs[k] !== null && attrs[k] !== undefined) node.setAttribute(k, attrs[k]); } }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+  function cssVar(name) {
+    return getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(name).trim() || "#888";
+  }
+
+  function fmtMoney(n) {
+    if (n === null || n === undefined || isNaN(n)) return "—";
+    var abs = Math.abs(n);
+    if (abs >= 1000000) return "$" + (n / 1000000).toFixed(2) + "M";
+    if (abs >= 1000) return "$" + (n / 1000).toFixed(1) + "k";
+    return "$" + n.toFixed(2);
+  }
+  function fmtMoneyExact(n) {
+    if (n === null || n === undefined || isNaN(n)) return "—";
+    return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmtInt(n) {
+    if (n === null || n === undefined || isNaN(n)) return "—";
+    return n.toLocaleString("en-US");
+  }
+  function fmtClock(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "—";
+    return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+  }
+  function fmtClockSec(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "—";
+    return fmtClock(iso) + ":" + String(d.getUTCSeconds()).padStart(2, "0") + " UTC";
+  }
+  function pretty(name) {
+    return String(name).split("_").map(function (w) {
+      return w.charAt(0) + w.slice(1).toLowerCase();
+    }).join(" ");
+  }
+
+  /* =================================================================
+     State
+     ================================================================= */
+
+  var state = {
+    lookbackMinutes: 30,
+    // key -> point. Fed by the REST snapshot and by every WebSocket frame.
+    points: new Map(),
+    alerts: null,          // the /api/analytics/alerts body
+    topProducts: null,     // the /api/analytics/batch/top-products body
+    lastRestStatus: null,  // the most recent realtime response body, for its message
+    serverMode: null,      // what the server says it is doing: KEYSPACE / POLLING / ...
+    serverModeReason: "",
+    connection: "connecting",  // connecting | live | polling | disconnected
+    lastUpdateAt: null,
+    restFailed: false,
+    restFailure: "",
+    tableOpen: { rev: false, vol: false, top: false }
+  };
+
+  function pointKey(p) { return p.dimension + "|" + p.dimensionValue + "|" + p.windowStart; }
+
+  function ingest(points) {
+    if (!points || !points.length) return;
+    for (var i = 0; i < points.length; i++) {
+      var p = points[i];
+      if (!p || !p.dimension || !p.windowStart) continue;
+      // The server sends full snapshots of a window, so a later frame for the same key simply
+      // replaces the earlier one. That is what makes dropping intermediate frames safe.
+      state.points.set(pointKey(p), p);
+    }
+    state.lastUpdateAt = new Date();
+  }
+
+  function prune() {
+    var cutoff = Date.now() - state.lookbackMinutes * 60000 - 120000;
+    state.points.forEach(function (p, k) {
+      if (new Date(p.windowStart).getTime() < cutoff) state.points.delete(k);
+    });
+  }
+
+  function pointsFor(dimension) {
+    var out = [];
+    var cutoff = Date.now() - state.lookbackMinutes * 60000;
+    state.points.forEach(function (p) {
+      if (p.dimension === dimension && new Date(p.windowStart).getTime() >= cutoff) out.push(p);
+    });
+    out.sort(function (a, b) { return a.windowStart < b.windowStart ? -1 : a.windowStart > b.windowStart ? 1 : 0; });
+    return out;
+  }
+
+  function hasAnyData() { return state.points.size > 0; }
+
+  /* =================================================================
+     Connection indicator. It must never claim more than is true.
+     ================================================================= */
+
+  function setConnection(kind, detail) {
+    state.connection = kind;
+    var dot = $("conn-dot"), label = $("conn-label"), det = $("conn-detail");
+    dot.className = "dot " + (kind === "live" ? "live" : kind === "polling" ? "poll" : kind === "disconnected" ? "down" : "idle");
+    label.textContent =
+      kind === "live" ? "Live over WebSocket" :
+      kind === "polling" ? "Polling fallback" :
+      kind === "disconnected" ? "Disconnected" : "Connecting…";
+    det.textContent = detail;
+  }
+
+  function connectionDetailSuffix() {
+    // "Last update" only once real windows have arrived. Saying "last update 3s ago" when the
+    // server has sent nothing but an empty snapshot would be the indicator's one job, done wrong.
+    if (!state.lastUpdateAt) return " No windows received yet.";
+    var secs = Math.round((Date.now() - state.lastUpdateAt.getTime()) / 1000);
+    return " Last update " + secs + "s ago.";
+  }
+
+  /* =================================================================
+     REST
+     ================================================================= */
+
+  // A non-2xx is a failure even though the body parses. The API returns a well-formed
+  // ApiError body with HTTP 503 when a backend is down, and treating that as success is how a
+  // dashboard ends up rendering "waiting for the stream" while the API is not answering at all.
+  function getJson(url) {
+    return fetch(url, { headers: { "Accept": "application/json" } }).then(function (r) {
+      return r.json().catch(function () { return null; }).then(function (body) {
+        return { ok: r.ok, status: r.status, body: body };
+      });
+    }).catch(function (e) {
+      return { ok: false, status: 0, body: null, transport: String(e && e.message ? e.message : e) };
+    });
+  }
+
+  function failureText(res) {
+    if (res.transport) return res.transport;
+    if (res.body && res.body.message) return "HTTP " + res.status + ": " + res.body.message;
+    return "HTTP " + res.status;
+  }
+
+  function loadRest() {
+    var m = state.lookbackMinutes;
+    return Promise.all([
+      getJson("/api/analytics/realtime/timeseries?dimension=CATEGORY&minutes=" + m),
+      getJson("/api/analytics/realtime/timeseries?dimension=GLOBAL&minutes=" + m),
+      getJson("/api/analytics/realtime/timeseries?dimension=REGION&minutes=" + m),
+      getJson("/api/analytics/alerts?minutes=" + m),
+      getJson("/api/analytics/batch/top-products?hours=24&limit=10")
+    ]).then(function (res) {
+      var realtimeOk = res[0].ok || res[1].ok || res[2].ok;
+      state.restFailed = !realtimeOk;
+      state.restFailure = realtimeOk ? "" : failureText(res[0]);
+
+      for (var i = 0; i < 3; i++) {
+        if (!res[i].ok) continue;
+        var ts = res[i].body;
+        if (!ts) continue;
+        state.lastRestStatus = ts;
+        if (ts.series) {
+          for (var s = 0; s < ts.series.length; s++) ingest(ts.series[s].points);
+        }
+      }
+      state.alerts = res[3].ok ? res[3].body : { status: "UNAVAILABLE", message: failureText(res[3]), alerts: [] };
+      state.topProducts = res[4].ok ? res[4].body
+        : { status: "UNAVAILABLE", message: failureText(res[4]), products: [] };
+      render();
+    });
+  }
+
+  var alertRefreshTimer = null;
+  function scheduleAlertRefresh() {
+    if (alertRefreshTimer) return;
+    alertRefreshTimer = setTimeout(function () {
+      alertRefreshTimer = null;
+      getJson("/api/analytics/alerts?minutes=" + state.lookbackMinutes).then(function (r) {
+        state.alerts = r.body;
+        render();
+      }).catch(function () { /* the feed keeps its previous contents */ });
+    }, 1200);
+  }
+
+  /* =================================================================
+     WebSocket, with an honest fallback to polling
+     ================================================================= */
+
+  var ws = null;
+  var wsRetries = 0;
+  var pollTimer = null;
+
+  function startPolling(reason) {
+    pollReason = reason;
+    if (!pollTimer) {
+      pollTimer = setInterval(function () {
+        loadRest().then(applyFallbackState);
+      }, POLL_INTERVAL_MS);
+    }
+    applyFallbackState();
+  }
+
+  var pollReason = "";
+
+  // Polling only counts as a working fallback while the REST endpoints answer. When they do not,
+  // the honest word is "disconnected", not "polling" -- nothing is being updated either way.
+  function applyFallbackState() {
+    if (state.connection === "live") return;
+    if (state.restFailed) {
+      setConnection("disconnected",
+        "The API is not answering (" + state.restFailure + "). Nothing on this page is being updated; "
+        + "any values still shown are from before the failure.");
+    } else if (pollTimer) {
+      setConnection("polling", pollReason + connectionDetailSuffix());
+    }
+  }
+
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  }
+
+  function connectWs() {
+    if (!("WebSocket" in window)) {
+      startPolling("This browser has no WebSocket support, so the page is polling the REST endpoints every 5s.");
+      return;
+    }
+    var proto = location.protocol === "https:" ? "wss:" : "ws:";
+    var url = proto + "//" + location.host + "/ws/metrics";
+    try {
+      ws = new WebSocket(url);
+    } catch (e) {
+      startPolling("The WebSocket could not be opened (" + e.message + "). Polling the REST endpoints every 5s.");
+      return;
+    }
+
+    ws.onopen = function () {
+      wsRetries = 0;
+      stopPolling();
+      setConnection("live", "Connected to " + url + ".");
+    };
+
+    ws.onmessage = function (event) {
+      var msg;
+      try { msg = JSON.parse(event.data); } catch (e) { return; }
+      if (msg.type === "hello" || msg.type === "mode") {
+        state.serverMode = msg.mode;
+        state.serverModeReason = msg.reason || "";
+        describeLive();
+      } else if (msg.type === "metrics") {
+        ingest(msg.metrics);
+        var flagged = (msg.metrics || []).some(function (p) { return p.anomaly; });
+        if (flagged) scheduleAlertRefresh();
+        prune();
+        describeLive();
+        render();
+      } else if (msg.type === "snapshot-begin") {
+        describeLive();
+      } else if (msg.type === "heartbeat") {
+        describeLive();
+      }
+    };
+
+    ws.onclose = function () {
+      ws = null;
+      wsRetries++;
+      var delay = Math.min(WS_RETRY_MAX_MS, WS_RETRY_BASE_MS * Math.pow(2, Math.min(wsRetries, 5)));
+      startPolling("The WebSocket closed. Polling the REST endpoints every 5s and retrying the socket in "
+        + Math.round(delay / 1000) + "s.");
+      setTimeout(connectWs, delay);
+    };
+
+    ws.onerror = function () {
+      // onclose always follows, and it is the one that owns the fallback. Handling it here too
+      // would start two pollers and two reconnect timers.
+    };
+  }
+
+  function describeLive() {
+    if (state.connection !== "live") return;
+    var detail;
+    if (state.serverMode === "KEYSPACE") {
+      detail = "Server is pushing on Redis keyspace notifications.";
+    } else if (state.serverMode === "POLLING") {
+      detail = "Socket is live, but the server is polling Redis internally (keyspace notifications unavailable).";
+    } else if (state.serverMode === "UNAVAILABLE") {
+      detail = "Socket is live, but the server cannot reach Redis: " + state.serverModeReason;
+    } else {
+      detail = "Socket is live.";
+    }
+    setConnection("live", detail + connectionDetailSuffix());
+  }
+
+  /* =================================================================
+     Rendering
+     ================================================================= */
+
+  function render() {
+    renderTiles();
+    renderRevenue();
+    renderVolume();
+    renderAlerts();
+    renderTopProducts();
+    var t = state.lastUpdateAt ? fmtClockSec(state.lastUpdateAt.toISOString()) : "—";
+    $("server-time").textContent = t;
+    applyFallbackState();
+  }
+
+  function emptyBlock(title, lines, steps) {
+    var box = el("div", { "class": "empty" });
+    box.appendChild(el("strong", null, title));
+    for (var i = 0; i < lines.length; i++) box.appendChild(el("p", { style: "margin:4px 0;" }, lines[i]));
+    if (steps && steps.length) {
+      var ol = el("ol");
+      for (var s = 0; s < steps.length; s++) {
+        var li = el("li");
+        li.innerHTML = steps[s];
+        ol.appendChild(li);
+      }
+      box.appendChild(ol);
+    }
+    return box;
+  }
+
+  function waitingBlock(extra) {
+    // When the API itself is unreachable, "waiting for the stream" is the wrong story: it implies
+    // the backend is fine and the pipeline is idle. Say what is actually broken.
+    if (state.restFailed) {
+      return emptyBlock("The API is not answering", [
+        state.restFailure,
+        "Nothing on this page is being updated. This panel is empty because no data could be read, "
+          + "not because the stream is idle."
+      ], null);
+    }
+    return emptyBlock(
+      "Waiting for the stream",
+      [extra || "The API is reachable and Redis holds no windows yet, so there is nothing to plot. This is the expected state before the pipeline is started — the panel stays empty rather than drawing zeros, because zero revenue in a live minute is a real and different answer."],
+      [
+        "<code>docker compose up -d kafka redis</code>",
+        "<code>docker compose up -d event-producer</code>",
+        "<code>docker compose up -d spark-master spark-worker streaming-job</code>",
+        "Windows appear here within one minute of the first batch."
+      ]
+    );
+  }
+
+  /* ---------------- KPI tiles ---------------- */
+
+  function renderTiles() {
+    var host = $("tiles");
+    clear(host);
+
+    var global = pointsFor("GLOBAL");
+    var revenue = 0, orders = 0, events = 0, peakUsers = 0, anomalies = 0;
+    for (var i = 0; i < global.length; i++) {
+      revenue += Number(global[i].totalRevenue) || 0;
+      orders += Number(global[i].orderCount) || 0;
+      events += Number(global[i].eventCount) || 0;
+      peakUsers = Math.max(peakUsers, Number(global[i].uniqueUsers) || 0);
+    }
+    state.points.forEach(function (p) { if (p.anomaly) anomalies++; });
+
+    var have = global.length > 0;
+    var aov = orders > 0 ? revenue / orders : null;
+    // "No windows in Redis yet" is only true if Redis actually answered. When the API is down we
+    // do not know what Redis holds, and saying otherwise would be an invented fact.
+    var why = state.restFailed ? "The API is not answering" : "No windows in Redis yet";
+
+    tile(host, "Revenue", have ? fmtMoneyExact(revenue) : null,
+      have ? "Across " + global.length + " window" + (global.length === 1 ? "" : "s") + ", last " + state.lookbackMinutes + " min"
+           : why);
+    tile(host, "Orders", have ? fmtInt(orders) : null,
+      have ? fmtInt(events) + " events total (ORDER_CREATED only counts as revenue)" : why);
+    tile(host, "Avg order value", aov !== null ? fmtMoneyExact(aov) : null,
+      aov !== null ? "Derived from revenue ÷ orders" : (state.restFailed ? why : "Needs at least one order"));
+    tile(host, "Flagged windows", have ? fmtInt(anomalies) : null,
+      have ? (anomalies === 0 ? "Detector has flagged nothing" : "Anomaly flag set by the streaming job")
+           : why);
+  }
+
+  function tile(host, label, value, foot) {
+    var card = el("div", { "class": "tile" });
+    card.appendChild(el("div", { "class": "label" }, label));
+    if (value === null || value === undefined) {
+      card.appendChild(el("div", { "class": "value nodata" }, "No data"));
+    } else {
+      card.appendChild(el("div", { "class": "value" }, value));
+    }
+    card.appendChild(el("div", { "class": "foot" }, foot));
+    host.appendChild(card);
+  }
+
+  /* ---------------- shared chart scaffolding ---------------- */
+
+  function niceTicks(max, count) {
+    if (!isFinite(max) || max <= 0) return [0, 1];
+    var raw = max / count;
+    var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+    var norm = raw / mag;
+    var step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+    var ticks = [];
+    for (var v = 0; v <= max + step * 0.5; v += step) ticks.push(v);
+    return ticks;
+  }
+
+  function isNarrow() { return window.innerWidth < 700; }
+
+  function drawFrame(svgNode, opts) {
+    clear(svgNode);
+    var w = svgNode.clientWidth || svgNode.parentNode.clientWidth || 600;
+    var narrow = isNarrow();
+    var m = {
+      top: 12,
+      right: opts.directLabels && !narrow ? 108 : 14,
+      bottom: 28,
+      left: opts.leftPad || 58
+    };
+    var h = opts.height || (narrow ? 210 : 260);
+    svgNode.setAttribute("width", w);
+    svgNode.setAttribute("height", h);
+    svgNode.setAttribute("viewBox", "0 0 " + w + " " + h);
+    return {
+      w: w, h: h, m: m, narrow: narrow,
+      iw: Math.max(10, w - m.left - m.right),
+      ih: Math.max(10, h - m.top - m.bottom)
+    };
+  }
+
+  function yAxis(svgNode, box, ticks, fmt) {
+    var g = svg("g", { "class": "tick" });
+    for (var i = 0; i < ticks.length; i++) {
+      var y = box.m.top + box.ih - (ticks[i] / ticks[ticks.length - 1]) * box.ih;
+      g.appendChild(svg("line", {
+        "class": "grid-line", x1: box.m.left, x2: box.m.left + box.iw, y1: y, y2: y,
+        "stroke-opacity": i === 0 ? 1 : 0.55
+      }));
+      var t = svg("text", { x: box.m.left - 8, y: y + 4, "text-anchor": "end" }, fmt(ticks[i]));
+      g.appendChild(t);
+    }
+    svgNode.appendChild(g);
+  }
+
+  function xTimeAxis(svgNode, box, stamps) {
+    var g = svg("g", { "class": "tick" });
+    g.appendChild(svg("line", {
+      "class": "axis-line",
+      x1: box.m.left, x2: box.m.left + box.iw,
+      y1: box.m.top + box.ih, y2: box.m.top + box.ih
+    }));
+    var maxLabels = box.narrow ? 3 : 6;
+    var step = Math.max(1, Math.ceil(stamps.length / maxLabels));
+    for (var i = 0; i < stamps.length; i += step) {
+      var x = stamps.length === 1 ? box.m.left + box.iw / 2
+        : box.m.left + (i / (stamps.length - 1)) * box.iw;
+      g.appendChild(svg("text", {
+        x: x, y: box.m.top + box.ih + 17,
+        "text-anchor": i === 0 ? "start" : (i >= stamps.length - step ? "end" : "middle")
+      }, fmtClock(stamps[i])));
+    }
+    svgNode.appendChild(g);
+  }
+
+  function renderLegend(host, entries) {
+    clear(host);
+    if (!entries.length) return;
+    for (var i = 0; i < entries.length; i++) {
+      var li = el("li");
+      var chip = el("span", { "class": "chip" });
+      chip.style.background = entries[i].color;
+      li.appendChild(chip);
+      li.appendChild(el("span", null, entries[i].label));
+      host.appendChild(li);
+    }
+  }
+
+  function tooltipShow(tip, shellId, x, y, html) {
+    tip.innerHTML = html;
+    tip.classList.add("on");
+    var shell = $(shellId);
+    var maxX = shell.clientWidth - tip.offsetWidth - 6;
+    tip.style.left = Math.max(4, Math.min(maxX, x + 14)) + "px";
+    tip.style.top = Math.max(4, y - 10) + "px";
+  }
+  function tooltipHide(tip) { tip.classList.remove("on"); }
+
+  function tableOf(columns, rows, caption) {
+    var wrap = el("div", { "class": "table-wrap" });
+    var t = el("table", { "class": "data" });
+    if (caption) t.appendChild(el("caption", null, caption));
+    var thead = el("thead"), tr = el("tr");
+    for (var c = 0; c < columns.length; c++) {
+      tr.appendChild(el("th", { "class": columns[c].numeric ? "n" : null, scope: "col" }, columns[c].label));
+    }
+    thead.appendChild(tr); t.appendChild(thead);
+    var tbody = el("tbody");
+    for (var r = 0; r < rows.length; r++) {
+      var row = el("tr");
+      for (var k = 0; k < columns.length; k++) {
+        row.appendChild(el("td", { "class": columns[k].numeric ? "n" : null }, rows[r][k]));
+      }
+      tbody.appendChild(row);
+    }
+    t.appendChild(tbody);
+    wrap.appendChild(t);
+    return wrap;
+  }
+
+  /* ---------------- revenue by category (multi-series line) ---------------- */
+
+  function buildCategorySeries() {
+    var pts = pointsFor("CATEGORY");
+    var stamps = [];
+    var seen = new Set();
+    var byName = new Map();
+    for (var i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      if (!seen.has(p.windowStart)) { seen.add(p.windowStart); stamps.push(p.windowStart); }
+      if (!byName.has(p.dimensionValue)) byName.set(p.dimensionValue, new Map());
+      byName.get(p.dimensionValue).set(p.windowStart, p);
+    }
+    stamps.sort();
+
+    var totals = [];
+    byName.forEach(function (windows, name) {
+      var sum = 0;
+      windows.forEach(function (p) { sum += Number(p.totalRevenue) || 0; });
+      totals.push({ name: name, total: sum, windows: windows });
+    });
+    totals.sort(function (a, b) { return b.total - a.total; });
+
+    // Colour slots are assigned in order and never cycled. With six categories in the contract and
+    // five slots, the tail is folded into a single "Other" series rather than reusing a colour --
+    // two different categories sharing a colour is a chart that lies.
+    var series = [];
+    for (var s = 0; s < Math.min(MAX_NAMED_SERIES, totals.length); s++) {
+      series.push({ name: pretty(totals[s].name), raw: totals[s].name, windows: totals[s].windows, colorVar: SERIES_VARS[s] });
+    }
+    if (totals.length > MAX_NAMED_SERIES) {
+      var merged = new Map();
+      for (var t = MAX_NAMED_SERIES; t < totals.length; t++) {
+        totals[t].windows.forEach(function (p, ws) {
+          var cur = merged.get(ws) || { totalRevenue: 0, orderCount: 0, windowStart: ws };
+          cur.totalRevenue += Number(p.totalRevenue) || 0;
+          cur.orderCount += Number(p.orderCount) || 0;
+          merged.set(ws, cur);
+        });
+      }
+      series.push({
+        name: OTHER_LABEL + " (" + (totals.length - MAX_NAMED_SERIES) + ")",
+        raw: OTHER_LABEL, windows: merged, colorVar: SERIES_VARS[4], isOther: true
+      });
+    }
+    return { stamps: stamps, series: series, categoryCount: totals.length };
+  }
+
+  function renderRevenue() {
+    var host = $("rev-shell"), svgNode = $("rev-chart"), tip = $("rev-tip");
+    var built = buildCategorySeries();
+    var status = $("rev-status");
+
+    if (!built.stamps.length) {
+      svgNode.setAttribute("height", 0);
+      clear(svgNode);
+      renderLegend($("rev-legend"), []);
+      showEmpty("rev", waitingBlock(state.restFailed
+        ? "The API is not answering, so no windows could be read: " + state.restFailure
+        : null));
+      status.textContent = statusText();
+      return;
+    }
+    hideEmpty("rev");
+
+    var colors = built.series.map(function (s) { return cssVar(s.colorVar); });
+    var max = 0;
+    built.series.forEach(function (s) {
+      s.windows.forEach(function (p) { max = Math.max(max, Number(p.totalRevenue) || 0); });
+    });
+    var ticks = niceTicks(max, 4);
+    var top = ticks[ticks.length - 1];
+
+    var box = drawFrame(svgNode, { directLabels: built.series.length <= 5, height: isNarrow() ? 220 : 280 });
+    yAxis(svgNode, box, ticks, function (v) { return fmtMoney(v); });
+    xTimeAxis(svgNode, box, built.stamps);
+
+    function xOf(i) {
+      return built.stamps.length === 1 ? box.m.left + box.iw / 2
+        : box.m.left + (i / (built.stamps.length - 1)) * box.iw;
+    }
+    function yOf(v) { return box.m.top + box.ih - (v / top) * box.ih; }
+
+    // Markers are 9px across, per the design system. At one window per minute a 30 minute lookback
+    // puts them ~25px apart and the line reads as a dotted rule, so past this density they are
+    // drawn only where they carry information (the flagged windows and the latest value) and the
+    // hover layer supplies per-point emphasis instead.
+    var denseMarkers = built.stamps.length <= 20;
+    var labelSlots = [];
+
+    for (var s = 0; s < built.series.length; s++) {
+      var ser = built.series[s];
+      var d = "", started = false, lastIdx = -1, lastY = 0;
+      for (var i = 0; i < built.stamps.length; i++) {
+        var p = ser.windows.get(built.stamps[i]);
+        if (!p) continue;                       // sparse: a gap is a gap, not a zero
+        var x = xOf(i), y = yOf(Number(p.totalRevenue) || 0);
+        d += (started ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + " ";
+        started = true; lastIdx = i; lastY = y;
+      }
+      if (!started) continue;
+      svgNode.appendChild(svg("path", { "class": "series-line", d: d.trim(), stroke: colors[s] }));
+
+      for (var j = 0; j < built.stamps.length; j++) {
+        var pt = ser.windows.get(built.stamps[j]);
+        if (!pt) continue;
+        if (!denseMarkers && !pt.anomaly && j !== lastIdx) continue;
+        svgNode.appendChild(svg("circle", {
+          cx: xOf(j), cy: yOf(Number(pt.totalRevenue) || 0), r: 4.5,
+          fill: colors[s], stroke: cssVar("--surface-1"), "stroke-width": 1.5
+        }));
+      }
+
+      if (!box.narrow && built.series.length <= 5 && lastIdx >= 0) {
+        labelSlots.push({ y: lastY, x: xOf(lastIdx) + 10, name: ser.name, color: colors[s] });
+      }
+    }
+
+    // Direct labels. Two rules from the design system are easy to get wrong here and both bit:
+    //   1. Text wears a TEXT token, never the series colour -- #eda100 on white is about 2:1 and
+    //      fails the 4.5:1 body-text floor. A small chip beside the label carries identity.
+    //   2. Labels must not overlap. The lower series end up within a few pixels of each other, so
+    //      they are pushed apart to a minimum gap after being sorted by y.
+    if (labelSlots.length) {
+      labelSlots.sort(function (a, b) { return a.y - b.y; });
+      var GAP = 15;
+      for (var q = 1; q < labelSlots.length; q++) {
+        if (labelSlots[q].y - labelSlots[q - 1].y < GAP) labelSlots[q].y = labelSlots[q - 1].y + GAP;
+      }
+      var overshoot = labelSlots[labelSlots.length - 1].y - (box.m.top + box.ih);
+      if (overshoot > 0) {
+        for (var q2 = 0; q2 < labelSlots.length; q2++) labelSlots[q2].y -= overshoot;
+      }
+      for (var L = 0; L < labelSlots.length; L++) {
+        var slot = labelSlots[L];
+        svgNode.appendChild(svg("rect", {
+          x: slot.x, y: slot.y - 4, width: 8, height: 8, rx: 2, fill: slot.color
+        }));
+        var lbl = svg("text", { "class": "series-label", x: slot.x + 12, y: slot.y + 4 }, slot.name);
+        lbl.setAttribute("fill", cssVar("--text-secondary"));
+        svgNode.appendChild(lbl);
+      }
+    }
+
+    renderLegend($("rev-legend"), built.series.map(function (s, i) {
+      return { label: s.name, color: colors[i] };
+    }));
+
+    // hover: crosshair + one tooltip listing every series at that window
+    var cross = svg("line", { "class": "grid-line", y1: box.m.top, y2: box.m.top + box.ih, x1: -99, x2: -99, "stroke-dasharray": "3 3" });
+    svgNode.appendChild(cross);
+    var focus = svg("g");
+    svgNode.appendChild(focus);
+    var hit = svg("rect", { "class": "hit", x: box.m.left, y: box.m.top, width: box.iw, height: box.ih });
+    svgNode.appendChild(hit);
+    hit.addEventListener("pointermove", function (ev) {
+      var rect = svgNode.getBoundingClientRect();
+      var rel = ev.clientX - rect.left;
+      var idx = built.stamps.length === 1 ? 0
+        : Math.round(((rel - box.m.left) / box.iw) * (built.stamps.length - 1));
+      idx = Math.max(0, Math.min(built.stamps.length - 1, idx));
+      var x = xOf(idx);
+      cross.setAttribute("x1", x); cross.setAttribute("x2", x);
+      var rows = "";
+      clear(focus);
+      for (var s2 = 0; s2 < built.series.length; s2++) {
+        var pp = built.series[s2].windows.get(built.stamps[idx]);
+        if (!pp) continue;
+        rows += "<tr><td><span class='chip' style='display:inline-block;background:" + colors[s2] + "'></span> "
+          + built.series[s2].name + "</td><td class='v'>" + fmtMoneyExact(Number(pp.totalRevenue)) + "</td></tr>";
+        // Per-point emphasis on hover, which is what replaces a permanent marker at high density.
+        focus.appendChild(svg("circle", {
+          cx: x, cy: yOf(Number(pp.totalRevenue) || 0), r: 5,
+          fill: colors[s2], stroke: cssVar("--surface-1"), "stroke-width": 2
+        }));
+      }
+      if (!rows) rows = "<tr><td>No data in this window</td></tr>";
+      tooltipShow(tip, "rev-shell", x, ev.clientY - rect.top,
+        "<div class='tt-title'>" + fmtClock(built.stamps[idx]) + " UTC window</div><table>" + rows + "</table>");
+    });
+    hit.addEventListener("pointerleave", function () {
+      tooltipHide(tip); clear(focus);
+      cross.setAttribute("x1", -99); cross.setAttribute("x2", -99);
+    });
+
+    // table
+    var cols = [{ label: "Window (UTC)" }];
+    built.series.forEach(function (s) { cols.push({ label: s.name, numeric: true }); });
+    var rows = built.stamps.map(function (ws) {
+      var row = [fmtClock(ws)];
+      built.series.forEach(function (s) {
+        var p = s.windows.get(ws);
+        row.push(p ? fmtMoneyExact(Number(p.totalRevenue)) : "—");
+      });
+      return row;
+    });
+    var tableHost = $("rev-table");
+    clear(tableHost);
+    tableHost.appendChild(tableOf(cols, rows, "Revenue per category per window, same data as the chart."));
+
+    $("rev-sub").textContent = built.categoryCount > MAX_NAMED_SERIES
+      ? "Top " + MAX_NAMED_SERIES + " categories by revenue, remaining " + (built.categoryCount - MAX_NAMED_SERIES)
+        + " folded into “Other”. One linear y-axis in currency."
+      : "One line per category, summed per window. One linear y-axis in currency.";
+    status.textContent = statusText();
+  }
+
+  /* ---------------- order volume (bars) ---------------- */
+
+  function renderVolume() {
+    var svgNode = $("vol-chart"), tip = $("vol-tip");
+    var pts = pointsFor("GLOBAL");
+    var status = $("vol-status");
+
+    if (!pts.length) {
+      clear(svgNode); svgNode.setAttribute("height", 0);
+      showEmpty("vol", waitingBlock(null));
+      status.textContent = statusText();
+      return;
+    }
+    hideEmpty("vol");
+
+    var max = 0;
+    for (var i = 0; i < pts.length; i++) max = Math.max(max, Number(pts[i].orderCount) || 0);
+    var ticks = niceTicks(max, 4);
+    var top = ticks[ticks.length - 1];
+
+    var box = drawFrame(svgNode, { directLabels: false, height: isNarrow() ? 200 : 240, leftPad: 46 });
+    yAxis(svgNode, box, ticks, function (v) { return fmtInt(v); });
+    xTimeAxis(svgNode, box, pts.map(function (p) { return p.windowStart; }));
+
+    var slot = box.iw / pts.length;
+    var barW = Math.max(3, slot - 2);          // 2px surface-coloured gap between adjacent fills
+    var color = cssVar("--series-1");
+    var surface = cssVar("--surface-1");
+
+    for (var b = 0; b < pts.length; b++) {
+      var v = Number(pts[b].orderCount) || 0;
+      var hgt = top === 0 ? 0 : (v / top) * box.ih;
+      var x = box.m.left + b * slot + (slot - barW) / 2;
+      var y = box.m.top + box.ih - hgt;
+      // Rounded data-end only, anchored to the baseline: rx on a plain rect would round the
+      // baseline corners too and lift the bar off its axis.
+      var r = Math.min(4, barW / 2, hgt);
+      var d = "M" + x + " " + (box.m.top + box.ih)
+        + " L" + x + " " + (y + r)
+        + " Q" + x + " " + y + " " + (x + r) + " " + y
+        + " L" + (x + barW - r) + " " + y
+        + " Q" + (x + barW) + " " + y + " " + (x + barW) + " " + (y + r)
+        + " L" + (x + barW) + " " + (box.m.top + box.ih) + " Z";
+      var path = svg("path", { d: d, fill: pts[b].anomaly ? cssVar("--critical") : color, stroke: surface, "stroke-width": 1 });
+      svgNode.appendChild(path);
+
+      // hit target larger than the mark
+      var hit = svg("rect", { "class": "hit", x: box.m.left + b * slot, y: box.m.top, width: slot, height: box.ih });
+      svgNode.appendChild(hit);
+      (function (p, node) {
+        node.addEventListener("pointermove", function (ev) {
+          var rect = svgNode.getBoundingClientRect();
+          tooltipShow(tip, "vol-shell", ev.clientX - rect.left, ev.clientY - rect.top,
+            "<div class='tt-title'>" + fmtClock(p.windowStart) + " UTC window</div><table>"
+            + "<tr><td>Orders</td><td class='v'>" + fmtInt(Number(p.orderCount)) + "</td></tr>"
+            + "<tr><td>Events</td><td class='v'>" + fmtInt(Number(p.eventCount)) + "</td></tr>"
+            + "<tr><td>Revenue</td><td class='v'>" + fmtMoneyExact(Number(p.totalRevenue)) + "</td></tr>"
+            + "<tr><td>Unique users</td><td class='v'>" + fmtInt(Number(p.uniqueUsers)) + "</td></tr>"
+            + (p.anomaly ? "<tr><td>Status</td><td class='v'>Anomaly</td></tr>" : "")
+            + "</table>");
+        });
+        node.addEventListener("pointerleave", function () { tooltipHide(tip); });
+      })(pts[b], hit);
+    }
+
+    // A single-measure chart normally needs no legend, and this one would not have had one --
+    // except that flagged windows are drawn in the reserved critical colour. A status colour must
+    // never travel without a text label, so the moment one bar is red the key appears.
+    var anyFlagged = pts.some(function (p) { return p.anomaly; });
+    renderLegend($("vol-legend"), anyFlagged
+      ? [{ label: "Orders", color: color }, { label: "Anomaly-flagged window", color: cssVar("--critical") }]
+      : []);
+
+    var tableHost = $("vol-table");
+    clear(tableHost);
+    tableHost.appendChild(tableOf(
+      [{ label: "Window (UTC)" }, { label: "Orders", numeric: true }, { label: "Events", numeric: true },
+       { label: "Revenue", numeric: true }, { label: "Flagged" }],
+      pts.map(function (p) {
+        return [fmtClock(p.windowStart), fmtInt(Number(p.orderCount)), fmtInt(Number(p.eventCount)),
+                fmtMoneyExact(Number(p.totalRevenue)), p.anomaly ? "Anomaly" : "—"];
+      }),
+      "Platform-wide (GLOBAL dimension) order volume per window."
+    ));
+    status.textContent = statusText();
+  }
+
+  /* ---------------- alerts ---------------- */
+
+  function renderAlerts() {
+    var host = $("alerts-body"), status = $("alerts-status");
+    clear(host);
+    var body = state.alerts;
+
+    if (!body) {
+      host.appendChild(emptyBlock("Not loaded yet", ["The alert feed has not been fetched."], null));
+      status.textContent = "";
+      return;
+    }
+    if (body.status === "UNAVAILABLE") {
+      host.appendChild(emptyBlock(
+        state.restFailed ? "The API is not answering" : "Alerts unavailable",
+        [body.message || "The API could not read Redis.",
+         "No anomalies can be shown. An empty feed here does not mean there are none."], null));
+      status.textContent = "";
+      return;
+    }
+    if (!body.alerts || !body.alerts.length) {
+      host.appendChild(emptyBlock(
+        hasAnyData() ? "No anomalies" : "Waiting for the stream",
+        [body.message || (hasAnyData()
+          ? "The detector has not flagged any window in this lookback."
+          : "Redis holds no windows yet.")],
+        null));
+      status.textContent = body.source ? "Source: " + body.source : "";
+      return;
+    }
+
+    var list = el("ul", { "class": "alert-list" });
+    for (var i = 0; i < body.alerts.length; i++) {
+      var a = body.alerts[i];
+      var li = el("li", { "class": "alert critical" });
+      // The status colour never travels alone: the text label says "Anomaly" as well.
+      li.appendChild(el("span", { "class": "tag" }, "Anomaly"));
+      var mid = el("div", { "class": "body" });
+      mid.appendChild(el("div", { "class": "who" }, pretty(a.dimensionValue) + " · " + pretty(a.dimension)));
+      var why = fmtMoneyExact(Number(a.observedRevenue)) + " over " + fmtInt(Number(a.observedOrders)) + " orders";
+      if (a.baselineRevenue !== null && a.baselineRevenue !== undefined) {
+        why += " vs " + fmtMoneyExact(Number(a.baselineRevenue)) + " local baseline";
+        if (a.deviationPercent !== null && a.deviationPercent !== undefined) {
+          why += " (" + (Number(a.deviationPercent) > 0 ? "+" : "") + Number(a.deviationPercent).toFixed(1) + "%)";
+        }
+      }
+      mid.appendChild(el("div", { "class": "why" }, why));
+      li.appendChild(mid);
+      li.appendChild(el("span", { "class": "when" }, fmtClock(a.windowStart)));
+      list.appendChild(li);
+    }
+    host.appendChild(list);
+    status.textContent = "Source: " + (body.source || "the anomaly flag on each cached window.");
+  }
+
+  /* ---------------- top products (batch) ---------------- */
+
+  function renderTopProducts() {
+    var svgNode = $("top-chart"), tip = $("top-tip"), status = $("top-status");
+    var body = state.topProducts;
+
+    if (!body || body.status === "UNAVAILABLE" || body.status === "DISABLED") {
+      clear(svgNode); svgNode.setAttribute("height", 0);
+      var title = state.restFailed ? "The API is not answering"
+        : (body && body.status === "DISABLED") ? "Batch path switched off"
+        : "Hive is unavailable";
+      var lines = [body ? (body.message || "") : "The batch endpoint has not been fetched."];
+      if (!state.restFailed) {
+        lines.push("The realtime panels above read Redis and are unaffected. That separation is "
+          + "deliberate: a warehouse outage must not take the live dashboard down.");
+      }
+      showEmpty("top", emptyBlock(title, lines, null));
+      status.textContent = "";
+      return;
+    }
+    if (!body.products || !body.products.length) {
+      clear(svgNode); svgNode.setAttribute("height", 0);
+      showEmpty("top", emptyBlock("No batch rows yet",
+        [body.message || "Hive answered and the table is empty."],
+        null));
+      status.textContent = "Window: " + (body.lowerBound || "—") + " onward, partitions from " + (body.partitionLowerDate || "—") + ".";
+      return;
+    }
+    hideEmpty("top");
+
+    var rows = body.products.slice(0, 10);
+    var max = 0;
+    for (var i = 0; i < rows.length; i++) max = Math.max(max, Number(rows[i].revenue) || 0);
+
+    var narrow = isNarrow();
+    var h = 26 * rows.length + 34;
+    var svgW = svgNode.clientWidth || svgNode.parentNode.clientWidth || 500;
+    clear(svgNode);
+    svgNode.setAttribute("width", svgW);
+    svgNode.setAttribute("height", h);
+    svgNode.setAttribute("viewBox", "0 0 " + svgW + " " + h);
+
+    var labelW = narrow ? 62 : 76;
+    var valueW = 78;
+    var barMax = Math.max(20, svgW - labelW - valueW - 8);
+    var color = cssVar("--series-1");
+    var surface = cssVar("--surface-1");
+
+    for (var r = 0; r < rows.length; r++) {
+      var v = Number(rows[r].revenue) || 0;
+      var wpx = max === 0 ? 0 : Math.max(2, (v / max) * barMax);
+      var y = 8 + r * 26;
+      var barH = 16;
+      var rad = Math.min(4, wpx / 2, barH / 2);
+      var x0 = labelW;
+      var d = "M" + x0 + " " + y
+        + " L" + (x0 + wpx - rad) + " " + y
+        + " Q" + (x0 + wpx) + " " + y + " " + (x0 + wpx) + " " + (y + rad)
+        + " L" + (x0 + wpx) + " " + (y + barH - rad)
+        + " Q" + (x0 + wpx) + " " + (y + barH) + " " + (x0 + wpx - rad) + " " + (y + barH)
+        + " L" + x0 + " " + (y + barH) + " Z";
+      svgNode.appendChild(svg("path", { d: d, fill: color, stroke: surface, "stroke-width": 1 }));
+      var lab = svg("text", { x: labelW - 8, y: y + 12, "text-anchor": "end", "class": "series-label" }, rows[r].productId);
+      lab.setAttribute("fill", cssVar("--text-secondary"));
+      svgNode.appendChild(lab);
+      var val = svg("text", { x: x0 + wpx + 8, y: y + 12 }, fmtMoney(v));
+      val.setAttribute("fill", cssVar("--text-muted"));
+      val.setAttribute("font-size", "11.5");
+      val.setAttribute("font-family", "ui-monospace, Menlo, Consolas, monospace");
+      svgNode.appendChild(val);
+
+      var hit = svg("rect", { "class": "hit", x: 0, y: y - 5, width: svgW, height: 26 });
+      svgNode.appendChild(hit);
+      (function (row, node) {
+        node.addEventListener("pointermove", function (ev) {
+          var rect = svgNode.getBoundingClientRect();
+          tooltipShow(tip, "top-shell", ev.clientX - rect.left, ev.clientY - rect.top,
+            "<div class='tt-title'>" + row.productId + "</div><table>"
+            + "<tr><td>Revenue</td><td class='v'>" + fmtMoneyExact(Number(row.revenue)) + "</td></tr>"
+            + "<tr><td>Units</td><td class='v'>" + fmtInt(Number(row.units)) + "</td></tr>"
+            + "<tr><td>Orders</td><td class='v'>" + fmtInt(Number(row.orders)) + "</td></tr>"
+            + "<tr><td>Avg order</td><td class='v'>" + fmtMoneyExact(Number(row.averageOrderValue)) + "</td></tr>"
+            + "</table>");
+        });
+        node.addEventListener("pointerleave", function () { tooltipHide(tip); });
+      })(rows[r], hit);
+    }
+
+    var tableHost = $("top-table");
+    clear(tableHost);
+    tableHost.appendChild(tableOf(
+      [{ label: "#", numeric: true }, { label: "Product" }, { label: "Revenue", numeric: true },
+       { label: "Units", numeric: true }, { label: "Orders", numeric: true }, { label: "Avg order", numeric: true }],
+      rows.map(function (p) {
+        return [p.rank, p.productId, fmtMoneyExact(Number(p.revenue)), fmtInt(Number(p.units)),
+                fmtInt(Number(p.orders)), fmtMoneyExact(Number(p.averageOrderValue))];
+      }),
+      "Ranked by revenue from ORDER_CREATED events only."
+    ));
+
+    $("top-sub").textContent = "Hive JDBC, " + body.hours + " hour window"
+      + (body.cached ? ", served from the API's query cache." : ", queried live.");
+    status.textContent = "Event-time bound " + body.lowerBound + " UTC, partitions from " + body.partitionLowerDate
+      + (body.elapsedMillis !== null && body.elapsedMillis !== undefined ? " · query took " + body.elapsedMillis + " ms" : "");
+  }
+
+  /* ---------------- empty-state plumbing per card ---------------- */
+
+  function showEmpty(prefix, node) {
+    var shell = $(prefix + "-shell");
+    var existing = shell.querySelector(".empty");
+    if (existing) shell.removeChild(existing);
+    shell.appendChild(node);
+    var legend = $(prefix + "-legend");
+    if (legend) clear(legend);
+    var tbl = $(prefix + "-table");
+    if (tbl) { clear(tbl); }
+  }
+  function hideEmpty(prefix) {
+    var shell = $(prefix + "-shell");
+    var existing = shell.querySelector(".empty");
+    if (existing) shell.removeChild(existing);
+  }
+
+  function statusText() {
+    var f = state.lastRestStatus && state.lastRestStatus.freshness;
+    if (!f) return "";
+    var bits = [];
+    if (f.newestWindowStart) bits.push("newest window " + fmtClock(f.newestWindowStart) + " UTC");
+    if (f.stalenessSeconds !== null && f.stalenessSeconds !== undefined) {
+      bits.push("written " + f.stalenessSeconds + "s ago (stale past " + f.stalenessThresholdSeconds + "s)");
+    }
+    if (f.keysScanned) bits.push(f.keysScanned + " Redis keys scanned with SCAN");
+    if (f.scanTruncated) bits.push("scan hit its key cap, this view is partial");
+    return bits.join(" · ");
+  }
+
+  /* =================================================================
+     Controls
+     ================================================================= */
+
+  function initTheme() {
+    var btn = $("theme-toggle");
+    var stored = null;
+    try { stored = localStorage.getItem("theme"); } catch (e) { /* private mode */ }
+    if (stored === "dark" || stored === "light") document.documentElement.setAttribute("data-theme", stored);
+    function sync() {
+      var dark = document.documentElement.getAttribute("data-theme") === "dark"
+        || (document.documentElement.getAttribute("data-theme") !== "light"
+            && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      btn.textContent = dark ? "Light theme" : "Dark theme";
+      btn.setAttribute("aria-pressed", dark ? "true" : "false");
+    }
+    sync();
+    btn.addEventListener("click", function () {
+      var dark = document.documentElement.getAttribute("data-theme") === "dark"
+        || (document.documentElement.getAttribute("data-theme") !== "light"
+            && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      var next = dark ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("theme", next); } catch (e) { /* ignore */ }
+      sync();
+      render();
+    });
+  }
+
+  function initToggles() {
+    var buttons = document.querySelectorAll(".table-toggle");
+    for (var i = 0; i < buttons.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var key = btn.getAttribute("data-target");
+          var open = !state.tableOpen[key];
+          state.tableOpen[key] = open;
+          btn.setAttribute("aria-pressed", open ? "true" : "false");
+          btn.textContent = open ? "Chart" : "Table";
+          $(key + "-shell").hidden = open;
+          var legend = $(key + "-legend");
+          if (legend) legend.hidden = open;
+          $(key + "-table").hidden = !open;
+        });
+      })(buttons[i]);
+    }
+  }
+
+  function initControls() {
+    $("lookback").addEventListener("change", function (e) {
+      state.lookbackMinutes = parseInt(e.target.value, 10) || 30;
+      state.points.clear();
+      loadRest();
+    });
+    $("refresh").addEventListener("click", function () { loadRest(); });
+    var t = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(t);
+      t = setTimeout(render, 120);
+    });
+  }
+
+  /* =================================================================
+     Visitor counter. Real counts only; the badge hides on failure.
+     ================================================================= */
+
+  function initUsage() {
+    var k = "visitor_id";
+    var id = null;
+    try { id = localStorage.getItem(k); } catch (e) { /* ignore */ }
+    if (!id) {
+      id = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID()
+        : String(Date.now()) + "-" + Math.random().toString(16).slice(2);
+      try { localStorage.setItem(k, id); } catch (e) { /* ignore */ }
+    }
+    fetch("/api/usage/visit", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ visitor_id: id })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (!d || d.available === false || d.unique_visitors === null || d.unique_visitors === undefined) {
+        throw new Error("counter unavailable");
+      }
+      $("usage-count").textContent = d.unique_visitors;
+      $("usage-badge").hidden = false;
+    }).catch(function () {
+      $("usage-badge").hidden = true;    // never show a number nobody measured
+    });
+  }
+
+  /* =================================================================
+     Boot
+     ================================================================= */
+
+  initTheme();
+  initToggles();
+  initControls();
+  initUsage();
+  render();
+  loadRest().then(function () { connectWs(); });
+
+  // Keeps the "last update Ns ago" text honest without re-rendering the charts.
+  setInterval(function () {
+    if (state.connection === "live") describeLive();
+  }, 5000);
+})();
+</script>
+</body>
+</html>

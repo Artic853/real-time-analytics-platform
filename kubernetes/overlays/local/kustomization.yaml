@@ -1,0 +1,254 @@
+# Local overlay: kind or minikube, one node, one laptop.
+#
+#   kubectl apply -k kubernetes/overlays/local
+#
+# What this overlay changes, and why each change is necessary rather than merely convenient:
+#
+#   1. ReadWriteMany -> ReadWriteOnce. No single-node provisioner (kind's local-path, minikube's
+#      hostpath) implements RWX. This works only because RWO is scoped to a NODE, not to a pod:
+#      the Spark driver, its executors, the metastore and HiveServer2 all mount the same claim
+#      because they are all on the same node. Add a second node and this overlay breaks -- which
+#      is the honest reason it is called `local` and not `small`.
+#
+#   2. Smaller requests everywhere. The base's requests add up to more CPU than a laptop Docker VM
+#      is usually given, and the failure mode is pods stuck Pending with `Insufficient cpu`, which
+#      is not an obvious message if you have not seen it before.
+#
+#   3. One API replica and one executor. Two API replicas on one node gives no availability, and
+#      two Spark executors on one node just splits the same cores.
+#
+#   4. imagePullPolicy stays IfNotPresent and the tags stay `-local`, because images built with
+#      `docker build` and loaded with `kind load docker-image` are not in any registry. A pull
+#      policy of Always here produces ErrImagePull on an image that is sitting right there.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rt-analytics
+
+resources:
+  - ../../base
+
+images:
+  - name: rt-analytics/analytics-api
+    newTag: "1.0.0-local"
+  - name: rt-analytics/event-producer
+    newTag: "1.0.0-local"
+  - name: rt-analytics/streaming-job
+    newTag: "1.0.0-local"
+
+patches:
+  # -------------------------------------------------------------------------
+  # Storage: RWX -> RWO, and smaller.
+  # -------------------------------------------------------------------------
+  - target:
+      kind: PersistentVolumeClaim
+      name: warehouse
+    patch: |
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: warehouse
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+
+  - target:
+      kind: PersistentVolumeClaim
+      name: spark-checkpoints
+    patch: |
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: spark-checkpoints
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 2Gi
+
+  - target:
+      kind: StatefulSet
+      name: kafka
+    patch: |
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: kafka
+      spec:
+        volumeClaimTemplates:
+          - metadata:
+              name: data
+            spec:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 5Gi
+        template:
+          spec:
+            containers:
+              - name: kafka
+                resources:
+                  requests:
+                    cpu: "100m"
+                    memory: "768Mi"
+                  limits:
+                    cpu: "1"
+                    memory: "1536Mi"
+                env:
+                  - name: KAFKA_HEAP_OPTS
+                    value: "-Xms256m -Xmx768m"
+                  # Two days rather than three. A laptop does not need 72 hours of retention and
+                  # the disk it would take is the disk everything else is sharing.
+                  - name: KAFKA_LOG_RETENTION_HOURS
+                    value: "48"
+
+  # -------------------------------------------------------------------------
+  # One replica of everything that has more than one.
+  # -------------------------------------------------------------------------
+  - target:
+      kind: Deployment
+      name: analytics-api
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: analytics-api
+      spec:
+        replicas: 1
+        template:
+          spec:
+            containers:
+              - name: analytics-api
+                resources:
+                  requests:
+                    cpu: "100m"
+                    memory: "512Mi"
+                  limits:
+                    cpu: "1"
+                    memory: "1Gi"
+
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: analytics-api
+    patch: |
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: analytics-api
+      spec:
+        minReplicas: 1
+        maxReplicas: 3
+
+  # minAvailable: 1 with a single replica means a node drain can never evict the API pod, and
+  # `kubectl drain` hangs waiting for a disruption budget that can never be satisfied. On a
+  # one-node cluster that is a footgun with no upside, so the budget is relaxed to zero here.
+  - target:
+      kind: PodDisruptionBudget
+      name: analytics-api
+    patch: |
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: analytics-api
+      spec:
+        minAvailable: 0
+
+  # -------------------------------------------------------------------------
+  # Hive, scaled to fit. HiveServer2's base request of 2Gi is the single largest in the stack.
+  # -------------------------------------------------------------------------
+  - target:
+      kind: Deployment
+      name: hive-server2
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: hive-server2
+      spec:
+        template:
+          spec:
+            containers:
+              - name: hiveserver2
+                resources:
+                  requests:
+                    cpu: "100m"
+                    memory: "1Gi"
+                  limits:
+                    cpu: "1"
+                    memory: "2Gi"
+
+  - target:
+      kind: StatefulSet
+      name: hive-metastore
+    patch: |
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: hive-metastore
+      spec:
+        template:
+          spec:
+            containers:
+              - name: metastore
+                resources:
+                  requests:
+                    cpu: "100m"
+                    memory: "768Mi"
+                  limits:
+                    cpu: "1"
+                    memory: "1536Mi"
+
+  # -------------------------------------------------------------------------
+  # Spark: one executor, smaller heaps, and a rate limit sized for a laptop.
+  # -------------------------------------------------------------------------
+  - target:
+      group: sparkoperator.k8s.io
+      kind: SparkApplication
+      name: streaming-job
+    patch: |
+      apiVersion: sparkoperator.k8s.io/v1beta2
+      kind: SparkApplication
+      metadata:
+        name: streaming-job
+      spec:
+        driver:
+          cores: 1
+          coreLimit: "1000m"
+          memory: "1g"
+          memoryOverhead: "384m"
+        executor:
+          instances: 1
+          cores: 1
+          coreLimit: "1000m"
+          memory: "1g"
+          memoryOverhead: "384m"
+
+  # A smaller per-batch cap, because the executor above has half the memory the base assumes. The
+  # number is a proportional guess, not a measurement -- see docs/RUNBOOK.md for how to pick one.
+  - target:
+      kind: ConfigMap
+      name: streaming-job-config
+    patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: streaming-job-config
+      data:
+        KAFKA_MAX_OFFSETS_PER_TRIGGER: "50000"
+
+  # -------------------------------------------------------------------------
+  # Less load. 50 events/second is fine on a cluster; on a laptop that is also running the JVMs
+  # consuming them it is enough to make the whole thing feel broken.
+  # -------------------------------------------------------------------------
+  - target:
+      kind: ConfigMap
+      name: event-producer-config
+    patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: event-producer-config
+      data:
+        EVENTS_PER_SECOND: "20"

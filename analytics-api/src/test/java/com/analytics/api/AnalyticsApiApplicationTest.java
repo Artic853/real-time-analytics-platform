@@ -3,8 +3,8 @@ package com.analytics.api;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.test.web.servlet.MockMvc;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -19,6 +19,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
  *   <li>{@code @AutoConfigureMockMvc} is <b>required</b>. In Boot 3 a plain {@code @SpringBootTest}
  *       gave you a MockMvc bean; in Boot 4 it does not, and omitting this annotation produces a
  *       "no qualifying bean of type MockMvc" failure that reads like a wiring mistake.</li>
+ *   <li>It also <b>moved package</b>. Boot 4's modularisation split the test auto-configurations
+ *       out of {@code spring-boot-test-autoconfigure}, so it is now
+ *       {@code org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc};
+ *       {@code org.springframework.boot.test.autoconfigure.web.servlet} no longer exists. Verified
+ *       against the Boot 4.1.0 javadoc, where the old path returns 404.</li>
  *   <li>Mocking uses {@code @MockitoBean} / {@code @MockitoSpyBean} from
  *       {@code org.springframework.test.context.bean.override.mockito}. {@code @MockBean} and
  *       {@code @SpyBean} were removed in Boot 4 and will not compile.</li>

@@ -16,6 +16,42 @@
 
   <properties>
     <main.class>com.analytics.streaming.StreamingJob</main.class>
+
+    <!--
+      Jedis 6.2.0, verified present on repo1.maven.org (published 2025-08-28) the same way every
+      other version in this build was; see docs/VERSIONS.md for the method. Pinned here rather
+      than in the parent's dependencyManagement because streaming-job is the only module that
+      talks to Redis directly: analytics-api reaches Redis through spring-boot-starter-data-redis,
+      which manages its own client. Two modules, two clients, no shared version to argue about.
+    -->
+    <jedis.version>6.2.0</jedis.version>
+
+    <!--
+      Spark on JDK 17+ needs the JVM opened up: it reaches into java.base internals for its
+      unsafe-based memory management and its serializer. spark-submit adds these automatically
+      (see org.apache.spark.launcher.JavaModuleOptions), but surefire and failsafe fork their own
+      JVMs and know nothing about that, so any test that starts a SparkSession dies with
+      InaccessibleObjectException without them. -XX:+IgnoreUnrecognizedVMOptions leads, so the
+      list stays harmless on a JVM that does not know one of the flags.
+    -->
+    <spark.test.jvm.args>-XX:+IgnoreUnrecognizedVMOptions
+      --add-opens=java.base/java.lang=ALL-UNNAMED
+      --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+      --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
+      --add-opens=java.base/java.io=ALL-UNNAMED
+      --add-opens=java.base/java.net=ALL-UNNAMED
+      --add-opens=java.base/java.nio=ALL-UNNAMED
+      --add-opens=java.base/java.util=ALL-UNNAMED
+      --add-opens=java.base/java.util.concurrent=ALL-UNNAMED
+      --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED
+      --add-opens=java.base/jdk.internal.ref=ALL-UNNAMED
+      --add-opens=java.base/sun.nio.ch=ALL-UNNAMED
+      --add-opens=java.base/sun.nio.cs=ALL-UNNAMED
+      --add-opens=java.base/sun.security.action=ALL-UNNAMED
+      --add-opens=java.base/sun.util.calendar=ALL-UNNAMED
+      --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED
+      -Djdk.reflect.useDirectMethodHandle=false
+      -Dio.netty.tryReflectionSetAccessible=true</spark.test.jvm.args>
   </properties>
 
   <dependencies>
@@ -71,6 +107,40 @@
       <scope>provided</scope>
     </dependency>
 
+    <!--
+      Redis client. Compile scope on purpose: unlike Spark, Jedis is NOT on a stock Spark
+      classpath, so it has to travel inside the uber-jar or every executor fails with
+      NoClassDefFoundError the first time a partition tries to write.
+
+      slf4j-api is excluded because Jedis declares 1.7.36 while the Spark runtime supplies 2.x.
+      Both would end up inside the shaded jar, and a 1.7 slf4j-api shadowing the 2.x one the
+      runtime expects produces a NoSuchMethodError from inside the logging framework, which is a
+      genuinely miserable thing to debug. The runtime's slf4j is API-compatible with what Jedis
+      compiles against, so excluding the older copy is safe.
+    -->
+    <dependency>
+      <groupId>redis.clients</groupId>
+      <artifactId>jedis</artifactId>
+      <version>${jedis.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-api</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+
+    <!--
+      Logging facade only. Spark ships slf4j and a binding on every executor, so shipping another
+      one would put two bindings on the classpath; `provided` compiles against the API and lets
+      the runtime supply it. Version comes from spring-boot-dependencies via the parent BOM.
+    -->
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <scope>provided</scope>
+    </dependency>
+
     <!-- Test -->
     <dependency>
       <groupId>org.junit.jupiter</groupId>
@@ -87,10 +157,43 @@
       <artifactId>testcontainers-kafka</artifactId>
       <scope>test</scope>
     </dependency>
+
+    <!--
+      The integration test publishes to the broker with a plain Kafka producer. kafka-clients does
+      arrive transitively through spark-sql-kafka-0-10, but relying on a transitive dependency for
+      a compile-time import is how a build breaks when an unrelated dependency is upgraded.
+      Version is managed by the parent, pinned to the 4.1.x line.
+    -->
+    <dependency>
+      <groupId>org.apache.kafka</groupId>
+      <artifactId>kafka-clients</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
     <plugins>
+      <!--
+        Surefire and failsafe fork a JVM that spark-submit never touches, so the module options
+        Spark needs on JDK 17+ have to be supplied here. Without them every test that builds a
+        SparkSession fails at startup, and it fails in a way that looks like a Spark bug rather
+        than a missing JVM flag.
+      -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <argLine>${spark.test.jvm.args}</argLine>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <configuration>
+          <argLine>${spark.test.jvm.args}</argLine>
+        </configuration>
+      </plugin>
+
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-shade-plugin</artifactId>

@@ -1,0 +1,297 @@
+# The Spark Structured Streaming job, as a SparkApplication for the Kubeflow Spark Operator.
+#
+# apiVersion verified on 2026-08-15 against kubeflow/spark-operator on master:
+# api/v1beta2/sparkapplication_types.go, examples/spark-pi.yaml and examples/spark-pi-prometheus.yaml
+# all use `sparkoperator.k8s.io/v1beta2`. There is no v1beta3 and no v1; the group has not moved.
+# (Worth stating, because "v1beta2 is stale" is a common assumption -- it is not. What *is* stale
+# in older material is the `GoogleCloudPlatform/spark-on-k8s-operator` repository path, which was
+# donated to Kubeflow, and the pre-donation v1beta1 API.)
+#
+# The operator itself is NOT installed by this kustomization. It is a cluster-scoped component with
+# its own CRDs, webhook and RBAC, and bundling somebody else's operator into an application's
+# manifests is how you end up with two copies of it. Install it once per cluster; the command is
+# in kubernetes/README.md. Applying this file without the CRD present fails with
+# `no matches for kind "SparkApplication"`, which is the correct and self-explaining error.
+#
+# ---------------------------------------------------------------------------
+# Checkpoint storage.
+#
+# docs/STREAMING.md: "Checkpoints must live on storage that survives the driver. A checkpoint on
+# the container's local disk is a checkpoint that exists exactly until the pod is rescheduled."
+# This PVC is that storage. It holds three per-query checkpoints (offsets, commits, state store)
+# plus the Hive sink's own commit markers, and deleting it is not a cache eviction -- see the
+# "Resetting a checkpoint" section of docs/RUNBOOK.md before you do it.
+#
+# ReadWriteMany, because the state store is written by executors, not only by the driver. On a
+# single-node cluster ReadWriteOnce is sufficient (RWO is node-scoped); overlays/local does that.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spark-checkpoints
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: streaming-job
+spec:
+  accessModes: ["ReadWriteMany"]
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+apiVersion: sparkoperator.k8s.io/v1beta2
+kind: SparkApplication
+metadata:
+  name: streaming-job
+  labels:
+    app.kubernetes.io/name: streaming-job
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: streaming-job
+spec:
+  type: Java
+  # Cluster mode: the driver runs in its own pod and creates executor pods itself. Client mode
+  # would put the driver in whatever pod submitted the job, which for a job that is supposed to
+  # run forever means its lifetime is tied to a submitter's.
+  mode: cluster
+
+  # Built from streaming-job/Dockerfile. Overridden per environment by the kustomize `images`
+  # field, which is why the tag here is a real version and not `latest`: an image tag that moves
+  # under a long-running streaming job means a driver restart silently changes the code that is
+  # running, and the checkpoint it resumes was written by the previous version.
+  image: rt-analytics/streaming-job:1.0.0
+  imagePullPolicy: IfNotPresent
+
+  mainClass: com.analytics.streaming.StreamingJob
+  # local:// means "already inside the image". The alternative, an http:// or s3a:// URL, makes
+  # every restart depend on that endpoint being up.
+  mainApplicationFile: "local:///opt/spark/app/streaming-job.jar"
+
+  # Must match the Spark distribution in the image and <spark.version> in the parent pom.
+  sparkVersion: "4.2.0"
+
+  # No `deps.packages`. spark-sql-kafka-0-10 and its runtime dependencies are baked into the
+  # image; see the long comment in streaming-job/Dockerfile for why resolving them from Maven
+  # Central at every driver start is the wrong trade for a 24/7 job.
+
+  restartPolicy:
+    # Always, not Never and not OnFailure. This job is meant to run forever, and a clean exit is
+    # itself a failure condition: awaitAnyTermination() only returns when a query has stopped.
+    type: Always
+    onFailureRetryInterval: 30
+    onSubmissionFailureRetryInterval: 60
+
+  # ---------------------------------------------------------------------------
+  # Volumes shared by driver and executors.
+  # ---------------------------------------------------------------------------
+  volumes:
+    - name: checkpoints
+      persistentVolumeClaim:
+        claimName: spark-checkpoints
+    - name: warehouse
+      persistentVolumeClaim:
+        claimName: warehouse
+
+  # ---------------------------------------------------------------------------
+  # Spark configuration. Everything here is a Spark property; everything the *job* reads is an
+  # environment variable further down. The split is not arbitrary: JobConfig has no Spark imports
+  # precisely so it can be unit tested without a cluster, so it cannot read a SparkConf.
+  # ---------------------------------------------------------------------------
+  sparkConf:
+    # Window boundaries are computed in the session time zone. On a driver in Asia/Kolkata a daily
+    # window starts at 18:30 UTC and quietly stops lining up with everyone else's.
+    "spark.sql.session.timeZone": "UTC"
+
+    # Exposes per-query streaming metrics through Spark's metrics system. Same numbers
+    # StreamingMetricsListener logs and publishes to stream:progress:{queryName} in Redis.
+    "spark.sql.streaming.metricsEnabled": "true"
+
+    # Executor metrics on the driver's Prometheus endpoint, so one scrape target covers both.
+    "spark.ui.prometheus.enabled": "true"
+
+    # A driver that dies takes every query with it, so the in-flight batch must be given a
+    # chance to commit before the pod goes away. The job installs a SIGTERM hook that stops the
+    # queries (docs/STREAMING.md, "Checkpoints and recovery"); this gives it room to finish.
+    # Nothing is lost without it -- the checkpoint replays the batch -- but every at-least-once
+    # side effect in that batch then happens twice.
+    "spark.kubernetes.executor.deleteOnTermination": "true"
+
+    # Event logs off. They are written per-application and a job that restarts forever produces an
+    # unbounded pile of them on a shared volume. The streaming query progress is the useful
+    # telemetry here and it goes to Redis and to Prometheus.
+    "spark.eventLog.enabled": "false"
+
+  hadoopConf:
+    # Spark talks to the metastore directly for the Hive sink, in addition to the job's own
+    # HIVE_METASTORE_URIS. Both are set; they must agree.
+    "hive.metastore.uris": "thrift://hive-metastore:9083"
+
+  # ---------------------------------------------------------------------------
+  # Prometheus metrics.
+  #
+  # PrometheusServlet, NOT the JMX exporter agent. The operator's `monitoring.prometheus` block
+  # wants a jmxExporterJar path inside the image, and the plain apache/spark image does not ship
+  # one -- which is exactly why the operator's own prometheus example uses a special
+  # `apache/spark:4.0.4-gcs-prometheus` image variant rather than the base tag. Rather than build
+  # and maintain a variant of a variant, this uses the sink Spark already has: PrometheusServlet
+  # serves OpenMetrics on the driver UI port at /metrics/prometheus.
+  #
+  # `prometheus` is optional in MonitoringSpec (verified in the CRD's Go types on 2026-08-15), so
+  # omitting it here is valid, not a missing field.
+  # ---------------------------------------------------------------------------
+  monitoring:
+    exposeDriverMetrics: true
+    exposeExecutorMetrics: true
+    metricsProperties: |
+      *.sink.prometheusServlet.class=org.apache.spark.metrics.sink.PrometheusServlet
+      *.sink.prometheusServlet.path=/metrics/prometheus
+      master.sink.prometheusServlet.path=/metrics/master/prometheus
+      applications.sink.prometheusServlet.path=/metrics/applications/prometheus
+
+  # ---------------------------------------------------------------------------
+  # Driver.
+  #
+  # Note there are no liveness or readiness probes here. That is not an oversight: SparkPodSpec in
+  # the v1beta2 CRD has no probe fields, and the driver's health is not a pod-level question. The
+  # operator watches the driver pod and reflects it in SparkApplication .status.applicationState;
+  # what actually needs alerting on is streaming query progress, which is a metric, not a probe.
+  # docs/RUNBOOK.md covers what to watch and at what thresholds.
+  # ---------------------------------------------------------------------------
+  driver:
+    cores: 1
+    # A limit above the request, so a burst during a large batch is absorbed rather than throttled
+    # into a missed trigger.
+    coreLimit: "1500m"
+    # Spark adds its own memoryOverhead on top of this when sizing the pod, so the pod's actual
+    # memory request is higher than the number here. The driver holds coordination state plus, in
+    # this job, the anomaly detector's ring buffers and one bounded collect per batch -- see the
+    # "driver OOM trap" section of docs/STREAMING.md for why that collect is bounded.
+    memory: "2g"
+    memoryOverhead: "512m"
+    serviceAccount: spark-driver
+    labels:
+      app.kubernetes.io/name: streaming-job
+      app.kubernetes.io/part-of: rt-analytics
+      app.kubernetes.io/component: spark-driver
+    annotations:
+      prometheus.io/scrape: "true"
+      prometheus.io/port: "4040"
+      prometheus.io/path: "/metrics/prometheus"
+    securityContext:
+      runAsUser: 185
+      runAsGroup: 185
+      fsGroup: 185
+      runAsNonRoot: true
+    volumeMounts:
+      - name: checkpoints
+        mountPath: /checkpoints
+      - name: warehouse
+        mountPath: /warehouse
+    # Every value below is read by name in com.analytics.streaming.JobConfig#parse. They are
+    # written as explicit configMapKeyRef entries rather than envFrom so that a key deleted from
+    # the ConfigMap fails the pod loudly instead of silently reverting the job to a built-in
+    # default -- which for KAFKA_BOOTSTRAP_SERVERS means quietly connecting to localhost:9092.
+    env:
+      - name: APP_NAME
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: APP_NAME } }
+      - name: KAFKA_BOOTSTRAP_SERVERS
+        valueFrom: { configMapKeyRef: { name: analytics-endpoints, key: KAFKA_BOOTSTRAP_SERVERS } }
+      - name: KAFKA_TOPIC
+        valueFrom: { configMapKeyRef: { name: analytics-endpoints, key: KAFKA_TOPIC } }
+      - name: KAFKA_STARTING_OFFSETS
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: KAFKA_STARTING_OFFSETS } }
+      - name: KAFKA_MAX_OFFSETS_PER_TRIGGER
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: KAFKA_MAX_OFFSETS_PER_TRIGGER } }
+      - name: CHECKPOINT_LOCATION
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: CHECKPOINT_LOCATION } }
+      - name: WAREHOUSE_LOCATION
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: WAREHOUSE_LOCATION } }
+      - name: DEAD_LETTER_LOCATION
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: DEAD_LETTER_LOCATION } }
+      - name: HIVE_ENABLED
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: HIVE_ENABLED } }
+      - name: HIVE_METASTORE_URIS
+        valueFrom: { configMapKeyRef: { name: analytics-endpoints, key: HIVE_METASTORE_URIS } }
+      - name: ANALYTICS_DATABASE
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANALYTICS_DATABASE } }
+      - name: RAW_EVENTS_TABLE
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: RAW_EVENTS_TABLE } }
+      - name: METRICS_TABLE
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: METRICS_TABLE } }
+      - name: REDIS_HOST
+        valueFrom: { configMapKeyRef: { name: analytics-endpoints, key: REDIS_HOST } }
+      - name: REDIS_PORT
+        valueFrom: { configMapKeyRef: { name: analytics-endpoints, key: REDIS_PORT } }
+      - name: REDIS_TTL_SECONDS
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: REDIS_TTL_SECONDS } }
+      - name: REDIS_POOL_MAX_TOTAL
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: REDIS_POOL_MAX_TOTAL } }
+      - name: REDIS_TIMEOUT_MILLIS
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: REDIS_TIMEOUT_MILLIS } }
+      - name: WINDOW_DURATION
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: WINDOW_DURATION } }
+      - name: WATERMARK_DELAY
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: WATERMARK_DELAY } }
+      - name: METRICS_TRIGGER_INTERVAL
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: METRICS_TRIGGER_INTERVAL } }
+      - name: RAW_TRIGGER_INTERVAL
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: RAW_TRIGGER_INTERVAL } }
+      - name: SHUFFLE_PARTITIONS
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: SHUFFLE_PARTITIONS } }
+      - name: FINAL_METRICS_ENABLED
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: FINAL_METRICS_ENABLED } }
+      - name: ANOMALY_BASELINE_WINDOWS
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_BASELINE_WINDOWS } }
+      - name: ANOMALY_MIN_SAMPLES
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_MIN_SAMPLES } }
+      - name: ANOMALY_WARNING_Z
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_WARNING_Z } }
+      - name: ANOMALY_SEVERE_Z
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_SEVERE_Z } }
+      - name: ANOMALY_CRITICAL_Z
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_CRITICAL_Z } }
+      - name: ANOMALY_COOLDOWN_MINUTES
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_COOLDOWN_MINUTES } }
+      - name: ANOMALY_MAX_ROWS_PER_BATCH
+        valueFrom: { configMapKeyRef: { name: streaming-job-config, key: ANOMALY_MAX_ROWS_PER_BATCH } }
+
+  # ---------------------------------------------------------------------------
+  # Executors.
+  #
+  # Two, matching a sensible partition count on a single-broker topic (3 partitions). More
+  # executors than Kafka partitions buys nothing on the source side: partitions cap useful
+  # parallelism, which is why docs/STREAMING.md says to scale executors and partitions together.
+  #
+  # No environment variables here. JobConfig is Serializable and is captured into the closures
+  # that run on executors, so the configuration is shipped with the task rather than re-read from
+  # the environment. Setting these env vars on executors too would create a second source of truth
+  # that only diverges under a partial rollout.
+  # ---------------------------------------------------------------------------
+  executor:
+    instances: 2
+    cores: 1
+    coreLimit: "1500m"
+    memory: "2g"
+    memoryOverhead: "512m"
+    labels:
+      app.kubernetes.io/name: streaming-job
+      app.kubernetes.io/part-of: rt-analytics
+      app.kubernetes.io/component: spark-executor
+    annotations:
+      prometheus.io/scrape: "false"
+    securityContext:
+      runAsUser: 185
+      runAsGroup: 185
+      fsGroup: 185
+      runAsNonRoot: true
+    volumeMounts:
+      - name: checkpoints
+        mountPath: /checkpoints
+      - name: warehouse
+        mountPath: /warehouse
+
+  # Dynamic allocation is deliberately off. It scales on pending-task backlog, which for a
+  # micro-batch stream oscillates every trigger interval: executors are added at the start of a
+  # batch and removed before the next one, and each add costs a pod start and a shuffle-state
+  # reshuffle. Structured Streaming with a fixed trigger wants a fixed executor count.
+  dynamicAllocation:
+    enabled: false

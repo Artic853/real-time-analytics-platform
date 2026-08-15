@@ -1,16 +1,17 @@
 package com.analytics.api;
 
+import com.analytics.api.config.AnalyticsProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 /**
  * Entry point for the analytics REST and WebSocket API.
  *
- * <p><b>Skeleton. Implementation is owned by the API agent.</b> This class exists so the module
- * compiles and boots, and so the intended shape of the service is written down before anyone
- * starts.
+ * <p>The service is implemented; see {@code docs/API.md} for the endpoint list and the wire shapes,
+ * and {@code src/main/resources/static/index.html} for the dashboard it serves.
  *
- * <p>Intended responsibilities:
+ * <p>Responsibilities:
  * <ul>
  *   <li>Serve hot windowed metrics out of Redis, read with the key layout defined by
  *       {@link com.analytics.common.Metrics#redisKey()} so the streaming job and this service
@@ -36,6 +37,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * @see com.analytics.common.Metrics the contract this API serves
  */
 @SpringBootApplication
+@EnableConfigurationProperties(AnalyticsProperties.class)
 public class AnalyticsApiApplication {
 
     /**

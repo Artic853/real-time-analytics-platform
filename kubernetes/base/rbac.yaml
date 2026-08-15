@@ -1,0 +1,91 @@
+# Service accounts and the one Role that actually needs permissions.
+#
+# The Spark driver is the only workload here that talks to the Kubernetes API. In cluster mode the
+# driver *is* the scheduler backend: it creates executor pods, deletes them when they are no longer
+# needed, and creates the ConfigMap holding the executor's Spark configuration. Without these
+# verbs the driver starts, fails to create a single executor, and the job hangs with a "Initial job
+# has not accepted any resources" message that names nothing about RBAC.
+#
+# Scope is a Role, not a ClusterRole: the driver only ever schedules into its own namespace.
+#
+# The other two service accounts hold no permissions at all. They exist so that each workload has
+# an identity that is not `default`, which matters for two reasons: `default` is shared with
+# anything else deployed here, and automountServiceAccountToken can then be turned off per
+# workload without affecting the driver.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark-driver
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: streaming-job
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spark-driver
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: streaming-job
+rules:
+  # Executor pods: created and deleted by the driver throughout the job's life.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete", "deletecollection", "patch"]
+  # The driver reads its own pod to copy owner references onto the executors, so that deleting
+  # the driver garbage-collects them instead of leaving orphans behind.
+  - apiGroups: [""]
+    resources: ["pods/log", "pods/status"]
+    verbs: ["get", "list"]
+  # Spark writes the executor configuration into a ConfigMap it creates and owns.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete", "update"]
+  # The driver publishes a headless service for itself so executors can reach the block manager.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "create", "delete"]
+  # Only needed when dynamic allocation with PVC reuse is enabled. It is not enabled here, and
+  # this rule is deliberately absent rather than granted "just in case":
+  #   - apiGroups: [""]
+  #     resources: ["persistentvolumeclaims"]
+  #     verbs: ["get", "list", "create", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spark-driver
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: streaming-job
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spark-driver
+subjects:
+  - kind: ServiceAccount
+    name: spark-driver
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: analytics-api
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: analytics-api
+# No token is mounted: this process never calls the Kubernetes API, and a mounted token is a
+# credential sitting in a container that has no use for it.
+automountServiceAccountToken: false
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: event-producer
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: event-producer
+automountServiceAccountToken: false

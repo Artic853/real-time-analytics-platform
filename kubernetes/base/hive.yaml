@@ -1,0 +1,475 @@
+# Hive Metastore, HiveServer2, and the Postgres that backs the metastore.
+#
+# ---------------------------------------------------------------------------
+# THIS IS THE LEAST VERIFIED PART OF THIS REPOSITORY. Read this before debugging it.
+# ---------------------------------------------------------------------------
+# docs/VERSIONS.md says the Hive images are the least certain part of docker-compose.yml: both
+# tags were confirmed to exist on Docker Hub, but the metastore/HiveServer2 pair was never
+# actually started and its environment-variable configuration is unverified. Nothing has changed
+# since. These manifests are a translation of that unverified compose configuration into
+# Kubernetes, so they inherit every one of its unknowns and add a few:
+#
+#   * SERVICE_NAME / SERVICE_OPTS / IS_RESUME are the apache/hive image's own contract. They are
+#     taken from the image's documentation and from docker-compose.yml, not from a running pod.
+#   * The uid the apache/hive image runs as is not known here, so runAsUser is not set and
+#     runAsNonRoot is left to catch it. If these pods fail with "container has runAsNonRoot and
+#     image will run as root", that is this assumption failing loudly, which is the intended
+#     outcome; the fix is in kubernetes/README.md.
+#   * The readiness probes below are weak, and are commented individually to say how.
+#
+# Expect to iterate on this file. The rest of the stack is designed so that you can: the API
+# reports DEGRADED rather than DOWN when the batch path is unavailable, `hive` is excluded from
+# the readiness group, and the live dashboard keeps working with all of this deleted. If Hive is
+# fighting you, set HIVE_ENABLED=false in both ConfigMaps and come back to it.
+
+# ---------------------------------------------------------------------------
+# The warehouse volume.
+#
+# ReadWriteMany, because three different things write to or read from it: the Spark driver and its
+# executors, the metastore, and HiveServer2. This is the single hardest storage requirement in the
+# project and it is where a cloud deployment should stop using a PVC at all -- see the note in
+# overlays/cloud, which points spark.sql.warehouse.dir at object storage instead.
+#
+# On a single-node kind or minikube cluster you can get away with ReadWriteOnce, because RWO is
+# scoped to a *node*, not to a pod: any number of pods on the same node may mount it. That is what
+# overlays/local does, and it is also why overlays/local cannot be scaled to a second node.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: warehouse
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    app.kubernetes.io/component: warehouse
+spec:
+  accessModes: ["ReadWriteMany"]
+  resources:
+    requests:
+      storage: 20Gi
+
+---
+# ---------------------------------------------------------------------------
+# Postgres: the metastore's own database. Not user data, not analytics data -- table definitions,
+# partition lists and column statistics. Losing it does not lose a single event, but it does lose
+# every table definition, and the Parquet files under the warehouse become an unindexed pile.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-metastore-db
+  labels:
+    app.kubernetes.io/name: hive-metastore-db
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hive-metastore-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hive-metastore-db
+  labels:
+    app.kubernetes.io/name: hive-metastore-db
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  serviceName: hive-metastore-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hive-metastore-db
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hive-metastore-db
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: database
+    spec:
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        # uid 70 is `postgres` in the alpine image. Explicit for the same reason as Redis: the
+        # image's own USER is root and it drops privileges in its entrypoint, which is too late.
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:17.11-alpine
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: metastore
+            - name: POSTGRES_USER
+              value: hive
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: analytics-secrets
+                  key: POSTGRES_PASSWORD
+            # A subdirectory, not the mount point itself. initdb refuses to run in a directory
+            # that is not empty, and a PVC mount is frequently not empty (lost+found on ext4).
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+          livenessProbe:
+            tcpSocket:
+              port: postgres
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            # pg_isready, not a TCP connect: Postgres binds its port during startup and recovery
+            # while rejecting connections, and a TCP probe passes throughout.
+            exec:
+              command: ["pg_isready", "-U", "hive", "-d", "metastore"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+
+---
+# ---------------------------------------------------------------------------
+# Metastore schema initialisation, as an explicit Job.
+#
+# docker-compose.yml sets IS_RESUME=true on the metastore, which tells the apache/hive entrypoint
+# to skip schema initialisation, while its comment describes -initSchema running on first boot.
+# Those two statements disagree, and the compose stack has never been started, so which one wins
+# in practice is unknown. Rather than carry the ambiguity across, schema creation is a separate
+# one-shot Job here and the metastore always runs with IS_RESUME=true.
+#
+# That is the better shape anyway: schema migration is not something a long-running server should
+# do on every start, silently, in parallel with N other replicas trying the same thing.
+#
+# `schematool -initSchema` is not idempotent -- it fails if the schema already exists. The Job is
+# therefore expected to fail on a second run against an initialised database, which is why
+# backoffLimit is low and why kubernetes/README.md tells you to delete it before re-applying.
+# ---------------------------------------------------------------------------
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hive-schema-init
+  labels:
+    app.kubernetes.io/name: hive-schema-init
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  backoffLimit: 3
+  # Cleans itself up an hour after finishing, so a re-apply is not blocked by a completed Job.
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hive-schema-init
+        app.kubernetes.io/part-of: rt-analytics
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: schematool
+          image: apache/hive:standalone-metastore-4.2.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              echo "waiting for postgres"
+              # No nc, no pg_isready in this image. /dev/tcp is a bash builtin and needs nothing.
+              for i in $(seq 1 60); do
+                if (exec 3<>/dev/tcp/hive-metastore-db/5432) 2>/dev/null; then
+                  echo "postgres reachable"; break
+                fi
+                sleep 5
+              done
+              /opt/hive/bin/schematool -dbType postgres -initSchema \
+                -url "jdbc:postgresql://hive-metastore-db:5432/metastore" \
+                -driver org.postgresql.Driver \
+                -userName hive \
+                -passWord "${POSTGRES_PASSWORD}"
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: analytics-secrets
+                  key: POSTGRES_PASSWORD
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+
+---
+# ---------------------------------------------------------------------------
+# Hive Metastore (Thrift, 9083).
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-metastore
+  labels:
+    app.kubernetes.io/name: hive-metastore
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hive-metastore
+  ports:
+    - name: thrift
+      port: 9083
+      targetPort: thrift
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: hive-metastore
+  labels:
+    app.kubernetes.io/name: hive-metastore
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  serviceName: hive-metastore
+  # Exactly one. The metastore itself is stateless -- all state is in Postgres -- so more than one
+  # would work, but a second replica buys availability for a component whose outage is already
+  # designed around (the API degrades, the hot path is untouched), and costs a second set of
+  # connections to a single-instance Postgres.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hive-metastore
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hive-metastore
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: metastore
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: metastore
+          image: apache/hive:standalone-metastore-4.2.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: thrift
+              containerPort: 9083
+          env:
+            - name: SERVICE_NAME
+              value: metastore
+            - name: DB_DRIVER
+              value: postgres
+            # Schema creation is the Job above, not this container.
+            - name: IS_RESUME
+              value: "true"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: analytics-secrets
+                  key: POSTGRES_PASSWORD
+            # The password is interpolated by the container's shell from the Secret-backed env
+            # var above, so it never appears in this file or in `kubectl get statefulset -o yaml`.
+            # It is still visible in the metastore's own process arguments inside the pod; making
+            # that go away needs a metastore-site.xml with a JCEKS credential provider, which is
+            # the right answer and is out of scope for a stack this size.
+            - name: SERVICE_OPTS
+              value: >-
+                -Djavax.jdo.option.ConnectionDriverName=org.postgresql.Driver
+                -Djavax.jdo.option.ConnectionURL=jdbc:postgresql://hive-metastore-db:5432/metastore
+                -Djavax.jdo.option.ConnectionUserName=hive
+                -Djavax.jdo.option.ConnectionPassword=$(POSTGRES_PASSWORD)
+                -Dhive.metastore.warehouse.dir=/warehouse
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          livenessProbe:
+            tcpSocket:
+              port: thrift
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            # A TCP check on a Thrift port, and it is weaker than it looks: the metastore binds
+            # 9083 and accepts connections even when its JDO connection to Postgres is broken, so
+            # this passes during exactly the failure it most needs to catch. A real check issues a
+            # get_all_databases call, which needs a Thrift client this image does not ship.
+            # Called out rather than dressed up; docs/RUNBOOK.md says what to run by hand instead.
+            tcpSocket:
+              port: thrift
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 8
+          volumeMounts:
+            - name: warehouse
+              mountPath: /warehouse
+      volumes:
+        - name: warehouse
+          persistentVolumeClaim:
+            claimName: warehouse
+
+---
+# ---------------------------------------------------------------------------
+# HiveServer2 (JDBC 10000, web UI 10002). The endpoint the API's batch path talks to.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: hive-server2
+  labels:
+    app.kubernetes.io/name: hive-server2
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: hive-server2
+  ports:
+    - name: jdbc
+      port: 10000
+      targetPort: jdbc
+    - name: http-ui
+      port: 10002
+      targetPort: http-ui
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hive-server2
+  labels:
+    app.kubernetes.io/name: hive-server2
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate. Two HiveServer2 instances briefly sharing the warehouse PVC is
+  # not harmful, but the API's connection pool holds sessions on a specific instance, and a
+  # rolling update hands out connections to a pod that is about to be deleted. With one replica
+  # there is nothing to gain from rolling anyway.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hive-server2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hive-server2
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: hiveserver2
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hiveserver2
+          image: apache/hive:4.2.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: jdbc
+              containerPort: 10000
+            - name: http-ui
+              containerPort: 10002
+          env:
+            - name: SERVICE_NAME
+              value: hiveserver2
+            - name: IS_RESUME
+              value: "true"
+            - name: SERVICE_OPTS
+              value: >-
+                -Dhive.metastore.uris=thrift://hive-metastore:9083
+                -Dhive.metastore.warehouse.dir=/warehouse
+                -Dhive.server2.enable.doAs=false
+          resources:
+            requests:
+              cpu: "300m"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          livenessProbe:
+            tcpSocket:
+              port: jdbc
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            # The web UI, not the JDBC port. HiveServer2 opens 10000 before it has connected to
+            # the metastore; the UI on 10002 comes up later in startup, so it is a slightly
+            # better proxy for "ready". Slightly. It still does not prove a query can run.
+            #
+            # This path is not verified against a running HiveServer2 -- see the file header.
+            httpGet:
+              path: /
+              port: http-ui
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 10
+          volumeMounts:
+            - name: warehouse
+              mountPath: /warehouse
+      volumes:
+        - name: warehouse
+          persistentVolumeClaim:
+            claimName: warehouse

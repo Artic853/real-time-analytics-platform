@@ -1,0 +1,219 @@
+# Network policy: default-deny ingress in the namespace, then explicit allows.
+#
+# This exists because of a specific decision made elsewhere in this directory: Kafka runs with
+# PLAINTEXT and no authentication, and Redis runs with no password. Both are defensible for an
+# in-cluster data plane and neither is defensible if anything in the cluster can reach them. The
+# access control for those two services is here, not in their own configuration.
+#
+# ---------------------------------------------------------------------------
+# IT DOES NOTHING UNLESS THE CNI ENFORCES IT.
+# ---------------------------------------------------------------------------
+# NetworkPolicy is an API that a network plugin may or may not implement. kind's default CNI
+# (kindnet) does NOT enforce NetworkPolicy: these objects are accepted by the API server, appear
+# in `kubectl get netpol`, and have no effect whatsoever. The same is true of minikube's default.
+# Calico, Cilium, and every managed offering worth using do enforce them.
+#
+# So on a local cluster this file is documentation of intent. Do not read "the policy is applied"
+# as "the traffic is blocked" without checking which CNI you are on. kubernetes/README.md has the
+# command.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  # Empty selector = every pod in the namespace. Everything below is an exception to this.
+  podSelector: {}
+  policyTypes: ["Ingress"]
+
+---
+# Kafka: reachable by the producer and by Spark driver/executors. Nothing else, including the API,
+# which never talks to Kafka -- it reads Redis and Hive.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kafka
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: event-producer
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: streaming-job
+        # Broker to broker, for the controller quorum and replication. Without this rule a
+        # multi-broker cluster cannot form a quorum and the whole StatefulSet hangs at startup --
+        # the classic way a default-deny policy turns a working Kafka into an unexplained one.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kafka
+      ports:
+        - protocol: TCP
+          port: 9092
+        - protocol: TCP
+          port: 9093
+
+---
+# Redis: written by the Spark job, read by the API. Two writers of very different shapes; neither
+# is the producer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: streaming-job
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: analytics-api
+      ports:
+        - protocol: TCP
+          port: 6379
+
+---
+# The metastore's Postgres. Reachable only by the metastore and the schema-init Job. Notably NOT
+# by the API: the API talks JDBC to HiveServer2, never to the metastore database directly, and a
+# rule that let it would be granting a read path to table metadata for no reason.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hive-metastore-db-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hive-metastore-db
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hive-metastore
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hive-schema-init
+      ports:
+        - protocol: TCP
+          port: 5432
+
+---
+# The metastore Thrift port: HiveServer2 and the Spark job (which writes through the metastore).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hive-metastore-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hive-metastore
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hive-server2
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: streaming-job
+      ports:
+        - protocol: TCP
+          port: 9083
+
+---
+# HiveServer2's JDBC port: the API only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hive-server2-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hive-server2
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: analytics-api
+      ports:
+        - protocol: TCP
+          port: 10000
+    # The web UI is left open within the namespace for debugging. It is read-only and carries no
+    # credentials; the JDBC port above is the one that matters.
+    - ports:
+        - protocol: TCP
+          port: 10002
+
+---
+# The API is the only thing meant to be reached from outside the namespace, so its rule is the
+# only one with a namespaceSelector. `{}` here means "any namespace in this cluster", which is
+# what an ingress controller running in ingress-nginx or kube-system needs. It is not "the
+# internet"; nothing here exposes a LoadBalancer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: analytics-api-ingress
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8082
+
+---
+# The Spark driver's UI and block manager ports, reachable by its own executors. Without this the
+# executors cannot register with the driver and the job never gets past "Initial job has not
+# accepted any resources" -- which reads like a resource problem and is a network policy problem.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spark-internal
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: streaming-job
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: streaming-job
+    # Prometheus scrapes the driver UI port. Left namespace-wide rather than pinned to a scraper
+    # label, because which namespace Prometheus runs in is a property of the cluster, not of this
+    # application.
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 4040

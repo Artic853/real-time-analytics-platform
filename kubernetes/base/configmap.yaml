@@ -1,0 +1,164 @@
+# Non-secret configuration for all three deployables.
+#
+# EVERY KEY IN THIS FILE IS READ BY NAME FROM THE JAVA. The authoritative definitions are:
+#
+#   streaming-job   com.analytics.streaming.JobConfig#parse        (env, then CLI flag)
+#   event-producer  com.analytics.producer.ProducerOptions#parse   (env, then CLI flag)
+#   analytics-api   analytics-api/src/main/resources/application.yml  (${NAME:default} placeholders)
+#
+# A typo here does not fail: JobConfig#envOr and Spring's ${NAME:default} both fall back to the
+# built-in default, so `KAFKA_BOOTSTRAP` instead of `KAFKA_BOOTSTRAP_SERVERS` produces a job that
+# starts cleanly and quietly talks to localhost:9092 forever. kubernetes/verify.py cross-checks
+# every key in this directory against the names actually present in the Java and the yml; run it
+# after editing this file.
+#
+# Split into three ConfigMaps rather than one, so that a change to a producer knob does not
+# trigger a rollout of the API, and so that each workload's `envFrom` reads only what concerns it.
+
+# ---------------------------------------------------------------------------
+# Shared endpoints. Same-namespace short DNS names, so the manifests are namespace-portable.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: analytics-endpoints
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+data:
+  # The bootstrap Service. Brokers advertise their per-pod headless DNS names, so a client that
+  # bootstraps here is redirected to kafka-0.kafka-headless... for the actual connection.
+  KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+  KAFKA_TOPIC: "ecommerce.events"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  # Logical Redis database. The API echoes this into analytics.websocket.redis-database because
+  # the keyspace notification channel name embeds it (__keyevent@<db>__:set). If the streaming
+  # job and the API ever disagree here, the dashboard connects, reports "live", and never updates.
+  REDIS_DATABASE: "0"
+  HIVE_METASTORE_URIS: "thrift://hive-metastore:9083"
+  HIVE_JDBC_URL: "jdbc:hive2://hive-server2:10000/default"
+
+---
+# ---------------------------------------------------------------------------
+# streaming-job. Consumed as explicit env entries by the SparkApplication driver.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: streaming-job-config
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+data:
+  APP_NAME: "rt-analytics-streaming"
+
+  # `latest` is consulted ONLY when a query has no checkpoint yet. It is not "reprocess on every
+  # restart" and it is not "skip the backlog on every restart"; after the first start this value
+  # is inert. See docs/RUNBOOK.md for how to actually reprocess.
+  KAFKA_STARTING_OFFSETS: "latest"
+
+  # Rate limit per micro-batch. NON-ZERO here, unlike the code default of 0 (unlimited).
+  #
+  # Structured Streaming has no automatic backpressure. Unbounded, a job that has been down for an
+  # hour tries to process the entire backlog in one micro-batch and OOMs the executors doing it,
+  # then restarts, then does it again. In a cluster with hard memory limits that loop is the
+  # difference between a slow recovery and no recovery. 200000 is a starting point sized against
+  # the executor memory set in streaming-job.yaml, not a measured optimum -- see docs/RUNBOOK.md.
+  KAFKA_MAX_OFFSETS_PER_TRIGGER: "200000"
+
+  # MUST be on storage that survives the driver pod. This path is a PVC mount; a checkpoint on a
+  # pod's ephemeral disk is a checkpoint that exists exactly until the pod is rescheduled.
+  CHECKPOINT_LOCATION: "/checkpoints/rt-analytics"
+  WAREHOUSE_LOCATION: "/warehouse"
+  DEAD_LETTER_LOCATION: "/warehouse/dead-letter"
+
+  HIVE_ENABLED: "true"
+  ANALYTICS_DATABASE: "analytics"
+  RAW_EVENTS_TABLE: "raw_events"
+  METRICS_TABLE: "windowed_metrics"
+
+  REDIS_TTL_SECONDS: "3600"
+  REDIS_POOL_MAX_TOTAL: "8"
+  REDIS_TIMEOUT_MILLIS: "2000"
+
+  # Must agree with analytics.metrics.window-seconds in the API (60).
+  WINDOW_DURATION: "1 minute"
+  WATERMARK_DELAY: "5 minutes"
+  METRICS_TRIGGER_INTERVAL: "10 seconds"
+  RAW_TRIGGER_INTERVAL: "60 seconds"
+  SHUFFLE_PARTITIONS: "8"
+  FINAL_METRICS_ENABLED: "true"
+
+  ANOMALY_BASELINE_WINDOWS: "30"
+  ANOMALY_MIN_SAMPLES: "8"
+  ANOMALY_WARNING_Z: "3.0"
+  ANOMALY_SEVERE_Z: "4.5"
+  ANOMALY_CRITICAL_Z: "6.0"
+  ANOMALY_COOLDOWN_MINUTES: "10"
+  ANOMALY_MAX_ROWS_PER_BATCH: "5000"
+
+  # SPARK_MASTER_URL is deliberately absent. JobConfig only calls SparkSession.Builder.master()
+  # when it is set, and the Spark Operator supplies `--master k8s://...` at submit time. Setting
+  # it here would override the operator and make the job undeployable.
+
+---
+# ---------------------------------------------------------------------------
+# event-producer.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: event-producer-config
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+data:
+  EVENTS_PER_SECOND: "50"
+  # 0 means run until interrupted. Any positive value makes this Deployment a crash-loop, because
+  # a Deployment restarts a container that exits successfully. If you want a bounded run, that is
+  # a Job, not a Deployment.
+  DURATION_SECONDS: "0"
+
+  # The burst is the deliberate anomaly the detector is meant to catch: 12x volume and value on
+  # one category. It is on by default here because a demo cluster with no anomalies shows an
+  # empty anomaly feed, which looks like a broken detector rather than a quiet system.
+  BURST_ENABLED: "true"
+  BURST_CATEGORY: "ELECTRONICS"
+  BURST_MULTIPLIER: "12"
+  BURST_START_SECOND: "120"
+  BURST_SECONDS: "60"
+
+  # RANDOM_SEED is intentionally unset: an unseeded run differs between pods, which is what you
+  # want from a traffic generator. Set it when you need a run to be reproducible.
+
+---
+# ---------------------------------------------------------------------------
+# analytics-api. Keys map to ${NAME:default} placeholders in application.yml.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: analytics-api-config
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+data:
+  SERVER_PORT: "8082"
+
+  # Not 8080/8081 even here, where nothing would collide. The port is the same in compose, in the
+  # image's EXPOSE, in the probes and in the Service; one number, changed in one place.
+  HIVE_ENABLED: "true"
+  HIVE_USER: "hive"
+
+  # Fully qualified, and they must equal ANALYTICS_DATABASE + RAW_EVENTS_TABLE / METRICS_TABLE
+  # from streaming-job-config above. The job writes these tables; the API reads them. A mismatch
+  # is an API that returns an empty batch panel with no error anywhere.
+  HIVE_RAW_EVENTS_TABLE: "analytics.raw_events"
+  HIVE_METRICS_TABLE: "analytics.windowed_metrics"
+
+  # Empty means same-origin only. The dashboard is served by this application, so it needs no
+  # entry. A WebSocket endpoint is not protected by CORS preflight, so widening this is a
+  # deliberate deployment decision, not a convenience.
+  WS_ALLOWED_ORIGINS: ""
+
+  # Attempt CONFIG SET notify-keyspace-events at startup. Set to "false" for a managed Redis where
+  # CONFIG is disabled, so the service goes straight to polling instead of logging a failure on
+  # every boot. The in-cluster Redis in this directory allows it.
+  WS_KEYSPACE_NOTIFICATIONS: "true"

@@ -1,0 +1,296 @@
+# Kafka in KRaft mode. No Zookeeper anywhere in this project.
+#
+# ---------------------------------------------------------------------------
+# READ THIS BEFORE RUNNING IT IN ANYTHING THAT MATTERS: use Strimzi instead.
+# ---------------------------------------------------------------------------
+# This StatefulSet is here because a repository that says "run this" should have something you can
+# actually run, and because a single `kubectl apply -k` that stands the whole stack up is worth
+# more for reading and for a demo than a page of instructions telling you to go install an
+# operator first. It is not the right way to run Kafka in production, and the difference is not
+# about polish.
+#
+# What a hand-rolled StatefulSet does not do, and cannot easily be made to do:
+#
+#   * Rolling restarts that respect in-sync replicas. `kubectl rollout restart` walks the ordinals
+#     and waits for readiness. It does not wait for under-replicated partitions to recover, so a
+#     three-broker rolling upgrade can take the second broker down while partitions from the first
+#     are still catching up, and that is data loss with min.insync.replicas=2.
+#   * Partition reassignment on scale-out. Adding replicas: 4 gives you an idle broker. Kafka does
+#     not move partitions on its own; somebody has to run kafka-reassign-partitions.
+#   * Scale-in at all. Removing a broker that still leads partitions loses them.
+#   * KRaft controller quorum membership changes. The voter set below is static and derived from
+#     KAFKA_CLUSTER_SIZE. Changing the number of controllers on a live cluster is a procedure, not
+#     an edit to a StatefulSet.
+#   * Certificate rotation, listener/auth changes, topic and user management as resources.
+#
+# Strimzi does all of the above, with `Kafka`, `KafkaNodePool`, `KafkaTopic` and `KafkaUser` CRDs,
+# and its KRaft support is the supported path. The honest recommendation:
+#
+#   local/demo   -> this file
+#   anything else -> Strimzi, and delete this file from the kustomization
+#
+# kubernetes/README.md restates this next to the apply order so it is not missed.
+#
+# ---------------------------------------------------------------------------
+# Headless service: stable per-pod DNS. This is what brokers advertise.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-headless
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  clusterIP: None
+  # Peers must be able to find each other before any of them is ready, otherwise the controller
+  # quorum can never form: every broker waits for a peer whose DNS does not resolve yet. This is
+  # the single most common way a hand-rolled KRaft StatefulSet deadlocks on first boot.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: kafka
+  ports:
+    - name: internal
+      port: 9092
+      targetPort: internal
+    - name: controller
+      port: 9093
+      targetPort: controller
+
+---
+# ---------------------------------------------------------------------------
+# Bootstrap service. Clients connect here; brokers redirect them to per-pod DNS.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: kafka
+  ports:
+    - name: internal
+      port: 9092
+      targetPort: internal
+
+---
+# ---------------------------------------------------------------------------
+# The per-pod startup shim.
+#
+# The apache/kafka image configures itself from KAFKA_* environment variables, which is fine for
+# everything that is the same on every broker and useless for the three things that are not:
+# node id, advertised listener, and the controller voter list. Those are derived from the pod
+# ordinal here and exported before handing control to the image's own entrypoint.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-entrypoint
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: rt-analytics
+data:
+  entrypoint.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    # StatefulSet pod names are always <name>-<ordinal>. The ordinal is stable across restarts and
+    # rescheduling, which is exactly the property a Kafka node id needs: a broker that comes back
+    # with a different id is a new broker with somebody else's log directory.
+    ordinal="${HOSTNAME##*-}"
+    export KAFKA_NODE_ID="${ordinal}"
+
+    domain="${POD_NAMESPACE}.svc.cluster.local"
+    self="${HOSTNAME}.${HEADLESS_SERVICE}.${domain}"
+
+    # Static voter set, one entry per replica. Derived rather than hardcoded so that the local
+    # overlay (1 replica) and the cloud overlay (3) share this file and cannot disagree with the
+    # StatefulSet's replica count -- as long as KAFKA_CLUSTER_SIZE is patched alongside it.
+    voters=""
+    for i in $(seq 0 $(( KAFKA_CLUSTER_SIZE - 1 ))); do
+      voters="${voters},${i}@kafka-${i}.${HEADLESS_SERVICE}.${domain}:9093"
+    done
+    export KAFKA_CONTROLLER_QUORUM_VOTERS="${voters#,}"
+
+    # Advertise the pod's own stable DNS name, never the Service name and never the pod IP. A
+    # client bootstraps against the `kafka` Service, is handed these names, and connects directly.
+    # Advertising the Service name instead would round-robin every connection to a random broker
+    # and break partition leadership entirely; advertising the pod IP breaks on reschedule.
+    export KAFKA_ADVERTISED_LISTENERS="INTERNAL://${self}:9092"
+
+    echo "kafka: node.id=${KAFKA_NODE_ID} advertised=${KAFKA_ADVERTISED_LISTENERS}"
+    echo "kafka: quorum voters=${KAFKA_CONTROLLER_QUORUM_VOTERS}"
+
+    # exec, so the JVM becomes PID 1 and receives SIGTERM directly. Without exec the shell holds
+    # PID 1, swallows the signal, and every broker shutdown is a 30 second kill -9 with an
+    # unclean log directory to recover on the next start.
+    exec /etc/kafka/docker/run
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  labels:
+    app.kubernetes.io/name: kafka
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  serviceName: kafka-headless
+  # One broker in the base. Replication factor 1 is the only value a single node can satisfy, and
+  # the settings below say so explicitly rather than inheriting a default that would silently
+  # leave __consumer_offsets under-replicated. overlays/cloud raises both together.
+  replicas: 1
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kafka
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafka
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: broker
+    spec:
+      # 60s, not the default 30s. A broker that is killed before it finishes flushing has to
+      # rebuild its indexes on the next start, which is slow and looks like a hang.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        # No runAsUser: the apache/kafka image already declares a non-root USER (appuser), and
+        # pinning a uid here that does not match the one the image's files are owned by produces
+        # a broker that cannot write its own log directory. fsGroup is what makes the PVC
+        # writable, whatever that uid turns out to be.
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kafka
+          image: apache/kafka:4.1.2
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/opt/rt/entrypoint.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: internal
+              containerPort: 9092
+            - name: controller
+              containerPort: 9093
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HEADLESS_SERVICE
+              value: kafka-headless
+            # MUST equal spec.replicas. The overlay that changes one changes both.
+            - name: KAFKA_CLUSTER_SIZE
+              value: "1"
+
+            # Combined broker+controller. Splitting the roles is the right production shape and is
+            # what Strimzi's KafkaNodePool gives you; on one node it is pure overhead.
+            - name: KAFKA_PROCESS_ROLES
+              value: "broker,controller"
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: "CONTROLLER"
+            - name: KAFKA_LISTENERS
+              value: "INTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+              value: "INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
+            - name: KAFKA_INTER_BROKER_LISTENER_NAME
+              value: "INTERNAL"
+
+            # PLAINTEXT with no authentication. Acceptable only because the NetworkPolicy in
+            # networkpolicy.yaml is the access control here. Exposing this Service outside the
+            # cluster without adding TLS and SASL first is a mistake.
+
+            - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+              value: "1"
+            - name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS
+              value: "0"
+            - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
+              value: "true"
+            - name: KAFKA_NUM_PARTITIONS
+              value: "3"
+
+            # Retention bounds the blast radius of a stopped consumer. It is also the thing that
+            # makes failOnDataLoss fire: if the job is down longer than this, the offsets its
+            # checkpoint expects are gone and events were genuinely skipped. See docs/RUNBOOK.md.
+            - name: KAFKA_LOG_RETENTION_HOURS
+              value: "72"
+
+            # Fixed cluster id. Generated ids are the usual way to end up with a formatted log
+            # directory that the next pod refuses to open ("The Cluster ID ... doesn't match").
+            - name: CLUSTER_ID
+              value: "rt-analytics-cluster-1"
+
+            # Heap set from the container limit below, leaving room for page cache and the JVM's
+            # own off-heap use. Kafka's throughput comes from the page cache, so giving the heap
+            # everything is actively counterproductive.
+            - name: KAFKA_HEAP_OPTS
+              value: "-Xms512m -Xmx1g"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "1Gi"
+            limits:
+              # No CPU limit would be the better choice for a broker (CFS throttling shows up as
+              # latency spikes that look like network problems). It is set here because this
+              # repository asserts programmatically that every container has both, and an
+              # unexplained exception is worse than a documented conservative limit.
+              cpu: "2"
+              memory: "2Gi"
+          livenessProbe:
+            # TCP, not an API call. Liveness answers "is this JVM wedged", and restarting a broker
+            # because a metadata request was slow is how a slow cluster becomes a dead one.
+            tcpSocket:
+              port: internal
+            initialDelaySeconds: 45
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            # A real API round trip. A broker with an open socket that cannot serve metadata is
+            # exactly the state that must not receive traffic, and a TCP check passes in it.
+            #
+            # The cost is honest and worth knowing: this forks a JVM every 30 seconds. Strimzi
+            # avoids it with a file-based readiness marker written by the broker itself. On a
+            # single-node dev cluster the overhead is acceptable; at scale it is not.
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1
+            initialDelaySeconds: 45
+            periodSeconds: 30
+            timeoutSeconds: 20
+            failureThreshold: 6
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kafka/data
+            - name: entrypoint
+              mountPath: /opt/rt
+              readOnly: true
+      volumes:
+        - name: entrypoint
+          configMap:
+            name: kafka-entrypoint
+            defaultMode: 0555
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi

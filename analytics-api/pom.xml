@@ -52,6 +52,23 @@
     </dependency>
 
     <!--
+      HikariCP for the Hive JDBC pool.
+
+      Declared explicitly rather than pulled in via spring-boot-starter-jdbc, because this module
+      wants a pool and nothing else that starter brings: DataSource auto-configuration, transaction
+      management, JdbcTemplate and a JDBC health contributor are all wrong for HiveServer2, which is
+      a query engine reached over Thrift and not this application's datastore. See
+      HiveDataSourceConfig for the reasoning and for the settings Hive's driver forces.
+
+      The version is managed by spring-boot-dependencies:4.1.0 (7.0.2), so it stays in lockstep with
+      the rest of the Boot BOM and is not pinned here.
+    -->
+    <dependency>
+      <groupId>com.zaxxer</groupId>
+      <artifactId>HikariCP</artifactId>
+    </dependency>
+
+    <!--
       Hive JDBC for the batch query path.
 
       WARNING: hive-jdbc has a very large transitive footprint (Hadoop, Jetty, a second logging

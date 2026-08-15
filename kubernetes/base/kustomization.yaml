@@ -1,0 +1,49 @@
+# Base layer. Do not apply this directly -- apply an overlay.
+#
+#   kubectl apply -k kubernetes/overlays/local
+#   kubectl apply -k kubernetes/overlays/cloud
+#
+# The base is deliberately not runnable on its own: it asks for ReadWriteMany volumes, which no
+# single-node cluster provides, and it names image tags that no registry has. An overlay is where
+# those become real. `kubectl apply -k kubernetes/base` will therefore appear to work and then
+# hang with pods Pending on unbound PVCs, which is why this comment is the first thing in the file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Every namespaced resource lands here, and the Namespace object below is renamed to match, so
+# there is exactly one place the namespace name is written.
+namespace: rt-analytics
+
+# Applied to every resource. `part-of` is repeated in each manifest's own labels because a reader
+# opening a single file should see it there too; kustomize adding it is what guarantees it.
+labels:
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/part-of: rt-analytics
+      app.kubernetes.io/managed-by: kustomize
+
+# Order here is documentation, not execution order: kubectl sorts by kind when applying, and
+# nothing in Kubernetes waits for anything else. What actually sequences this stack is each
+# workload's own retry behaviour -- see the apply order section of kubernetes/README.md.
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - configmap.yaml
+  - secret.yaml
+  - networkpolicy.yaml
+  - kafka.yaml
+  - redis.yaml
+  - hive.yaml
+  - streaming-job.yaml
+  - analytics-api.yaml
+  - event-producer.yaml
+
+# Placeholder tags. Both overlays override these; neither uses `latest`, and CI should set them
+# to an immutable digest.
+images:
+  - name: rt-analytics/analytics-api
+    newTag: "1.0.0"
+  - name: rt-analytics/event-producer
+    newTag: "1.0.0"
+  - name: rt-analytics/streaming-job
+    newTag: "1.0.0"

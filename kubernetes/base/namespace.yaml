@@ -1,0 +1,27 @@
+# The namespace everything in this project lives in.
+#
+# Pod Security Admission is configured, but note what is enforced and what is not:
+#
+#   enforce: baseline    - rejected at admission
+#   warn/audit: restricted - reported, not rejected
+#
+# Every pod in this directory is *written* to the `restricted` standard: runAsNonRoot,
+# allowPrivilegeEscalation false, all capabilities dropped, seccompProfile RuntimeDefault. So
+# `enforce: restricted` would be the honest setting if any of it had been run. It has not. Three
+# of the images here (apache/hive, apache/kafka, postgres) have their uid and privilege behaviour
+# taken from reading their upstream Dockerfiles, not from observing a running pod, and PSA rejects
+# at admission: a wrong guess becomes "no pod, no useful error in the workload's own logs" rather
+# than a fixable startup failure.
+#
+# So: enforce the level that is certain, warn at the level that is intended. Once the stack has
+# actually run, `enforce` should be moved to `restricted` and this comment deleted.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rt-analytics
+  labels:
+    app.kubernetes.io/part-of: rt-analytics
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

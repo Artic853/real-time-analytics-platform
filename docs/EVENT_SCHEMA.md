@@ -201,7 +201,8 @@ Timestamps use the same fixed-width format as `OrderEvent.timestamp`.
 metrics:{dimension}:{dimensionValue}:{windowStartEpochMillis}
 ```
 
-Example: `metrics:CATEGORY:ELECTRONICS:1786774500000`
+Example: `metrics:CATEGORY:ELECTRONICS:1786702500000`
+(`1786702500000` is `2026-08-14T10:15:00.000Z`, the `windowStart` in the example above.)
 
 Both sides must use `Metrics.redisKey()` (or the static
 `Metrics.redisKey(dimension, dimensionValue, windowStart)`) rather than formatting the string

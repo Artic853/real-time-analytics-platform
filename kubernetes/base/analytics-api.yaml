@@ -1,0 +1,230 @@
+# analytics-api: the Spring Boot REST + WebSocket service and the dashboard it serves.
+#
+# This is a separate Deployment from the streaming job on purpose, and the reason is worth stating
+# where somebody will read it: the streaming job is a Spark driver. Fusing the two -- running a
+# SparkSession inside this pod so that one process both aggregates and serves -- is the shortcut
+# this project deliberately does not take. It would tie the API's replica count to the driver's
+# (there is exactly one driver), make every API restart a stream restart with checkpoint recovery,
+# and put an unbounded data-plane workload in the same heap as a latency-sensitive request path.
+# The HPA below would then be scaling a Spark driver, which is not a thing you can do.
+#
+# See the "Two processes, not one" section of README.md.
+apiVersion: v1
+kind: Service
+metadata:
+  name: analytics-api
+  labels:
+    app.kubernetes.io/name: analytics-api
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: analytics-api
+  ports:
+    - name: http
+      port: 8082
+      targetPort: http
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: analytics-api
+  labels:
+    app.kubernetes.io/name: analytics-api
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  # Two, so a rollout or a node drain never takes the dashboard down. The HPA below owns this
+  # number at runtime; it is set here only so the first apply does not start at one.
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: analytics-api
+        app.kubernetes.io/part-of: rt-analytics
+        app.kubernetes.io/component: api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8082"
+        prometheus.io/path: "/actuator/prometheus"
+    spec:
+      serviceAccountName: analytics-api
+      automountServiceAccountToken: false
+      # 45s. WebSocket sessions do not drain instantly: the server has to finish its flush
+      # interval and let clients reconnect elsewhere. Spring Boot's `server.shutdown: graceful`
+      # (set in application.yml) is what makes this window useful rather than just a delay.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # Spread replicas across nodes where possible, but do not refuse to schedule on a
+      # single-node cluster. ScheduleAnyway is what makes this file work unchanged on kind.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: analytics-api
+      containers:
+        - name: analytics-api
+          image: rt-analytics/analytics-api:1.0.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8082
+          envFrom:
+            - configMapRef:
+                name: analytics-api-config
+            - configMapRef:
+                name: analytics-endpoints
+          env:
+            - name: HIVE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: analytics-secrets
+                  key: HIVE_PASSWORD
+            # Container-aware heap sizing plus a shutdown-friendly GC. MaxRAMPercentage reads the
+            # cgroup limit below, so there is no -Xmx here to drift out of sync with it.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+          resources:
+            requests:
+              # The request is what the HPA computes utilisation against. Setting it too high
+              # makes the HPA think a busy pod is idle and never scale; too low and it scales on
+              # startup noise. 250m is a working starting point, not a measured one.
+              cpu: "250m"
+              memory: "768Mi"
+            limits:
+              cpu: "1"
+              memory: "1536Mi"
+          startupProbe:
+            # A Spring Boot context with a JDBC pool and a Redis connection takes tens of seconds
+            # to come up on a cold JVM. Without a startupProbe the liveness probe has to be given
+            # a long initialDelaySeconds, which then applies for the pod's entire life and makes
+            # a genuinely wedged process take minutes to be noticed. The startupProbe absorbs the
+            # slow start so liveness can stay aggressive afterwards.
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            # /healthz, which returns 200 whenever the process is serving HTTP at all.
+            #
+            # Deliberately NOT /actuator/health: that aggregates backends and returns 503 when
+            # Redis is unreachable. Restarting this pod does not fix Redis. It removes the only
+            # component that was still able to serve cached responses and tell a user what is
+            # wrong, and it does it in a loop.
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+          readinessProbe:
+            # The readiness *group*, which application.yml defines as readinessState + hotMetrics
+            # and which deliberately excludes `hive`. So: Redis down or empty -> out of the load
+            # balancer, because the live dashboard cannot be served. HiveServer2 down -> stays in,
+            # reports DEGRADED, serves the realtime half. That distinction is the whole point of
+            # the custom DEGRADED status; see docs/API.md.
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            # readOnlyRootFilesystem is on, so anything the JVM writes needs an explicit mount.
+            # /tmp is used by the JVM itself (hsperfdata, and Tomcat's upload scratch dir).
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: analytics-api
+  labels:
+    app.kubernetes.io/name: analytics-api
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: analytics-api
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          # Higher than the CPU target because a JVM's RSS rises to fill whatever heap it is given
+          # and then stays there. A memory target that a healthy idle JVM already exceeds is an
+          # autoscaler that only ever scales up.
+          averageUtilization: 85
+  behavior:
+    scaleUp:
+      # Short window: a traffic spike on a dashboard is exactly when you want more replicas.
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+    scaleDown:
+      # Five minutes. Scaling down drops WebSocket sessions, which the dashboard recovers from by
+      # reconnecting -- but doing that repeatedly because CPU oscillates around the target is
+      # visible to every user watching the page. Slow down beats responsive down here.
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+# NOTE: this HPA needs metrics-server in the cluster. Without it the HPA reports
+# `unknown / 70%` for both metrics and never acts. On kind and minikube it is not installed by
+# default; kubernetes/README.md has the one-liner.
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: analytics-api
+  labels:
+    app.kubernetes.io/name: analytics-api
+    app.kubernetes.io/part-of: rt-analytics
+spec:
+  # minAvailable: 1, not maxUnavailable: 1. With the HPA able to scale to 2, `maxUnavailable: 1`
+  # would permit a drain to take both replicas when there are two. Expressed as a floor, the
+  # invariant holds at every replica count.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: analytics-api
