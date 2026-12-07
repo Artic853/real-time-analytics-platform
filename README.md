@@ -11,10 +11,15 @@ pushes updates to a browser as they are written.
 Author: Shreya Kumari ([Artic853](https://github.com/Artic853)). MIT licensed.
 
 **Read [Status and limitations](#status-and-limitations) before evaluating anything here.** The
-code has never been compiled against its real dependencies and no cluster has ever run it. That
-section says exactly what is verified and what is not.
+Java sources and tests compile on JDK 21. Track the individual runtime checks below.
 
 ---
+
+## Build verification
+
+Use JDK 21 and Maven 3.9+. Run `mvn -B -ntp verify -DskipITs=true` for a local build. With Docker available, repeat with `-DskipITs=false` for Testcontainers. The CI runner uses `-s .github/maven-settings.xml` to read Maven Central through Google's mirror after the primary endpoint returned HTTP 429. Omit that option to use your own Maven settings. The test and packaging jobs propagate Maven failures even when saving logs through `tee`.
+
+The supplied Compose stack publishes service ports on loopback. Keep its sample credentials local. Verify ingestion, dashboard updates and restart recovery before considering a shared deployment.
 
 ## Contents
 
@@ -321,15 +326,7 @@ scale-in, quorum membership changes, certificate rotation), are argued in full i
 
 ## Status and limitations
 
-This section is deliberately blunt, and it is the one to read first if you are evaluating this
-repository.
-
-**Nothing in this repository has ever been compiled against its real dependencies.** It was written
-in an environment with no access to Maven Central and no local Maven repository cache. Only
-`common` and the pure-JDK producer classes were compiled and executed locally, with `javac` against
-the real JDK 21. Everything touching Spark, Kafka, Jackson, Spring Boot or Testcontainers is
-type-unverified. GitHub Actions is the first genuine compile this code will ever receive, and until
-that workflow is green, "it compiles" is an assumption and not a fact.
+[GitHub Actions](https://github.com/Artic853/real-time-analytics-platform/actions/runs/47769343482/job/146461811553) compiled the Java sources and test classes for all four modules against their dependencies. Use the latest CI result for unit, integration and packaging status. Compilation alone does not validate the cluster.
 
 **No cluster has ever run any of this.** Not Kubernetes, not Docker Compose, not `spark-submit`. No
 container image in this repository has been built, because there was no Docker daemon either. The

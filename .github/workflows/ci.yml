@@ -16,7 +16,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
     branches: ["**"]
   workflow_dispatch:
@@ -27,10 +27,14 @@ concurrency:
 
 env:
   # -B batch mode, no colour/progress spam. -ntp hides transfer noise so real errors stand out.
-  MAVEN_ARGS: "-B -ntp"
+  MAVEN_ARGS: "-B -ntp -s .github/maven-settings.xml"
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -54,13 +58,13 @@ jobs:
       # Compiles main sources across all four modules. This is the single most valuable step in
       # the whole workflow: it is the first point at which anything is truly type-checked.
       - name: Compile all modules
-        run: mvn ${{ env.MAVEN_ARGS }} -q compile
+        run: mvn compile
 
       # Test sources are compiled separately so a broken test does not masquerade as broken
       # production code. test-compile also type-checks the Testcontainers usage without needing
       # a Docker daemon.
       - name: Compile test sources
-        run: mvn ${{ env.MAVEN_ARGS }} -q test-compile
+        run: mvn test-compile
 
   # ---------------------------------------------------------------------------
   # 2. Unit tests. No Docker, no network services.
@@ -84,15 +88,8 @@ jobs:
       # skipITs stays at its default of true here, so failsafe does not run and no Docker is
       # required. Surefire runs everything that is not named *IT.
       - name: Run unit tests
-        run: mvn ${{ env.MAVEN_ARGS }} verify -DskipITs=true 2>&1 | tee unit-tests.log
+        run: mvn verify -DskipITs=true 2>&1 | tee unit-tests.log
 
-      - name: Publish test report
-        uses: mikepenz/action-junit-report@v5
-        if: always()
-        with:
-          report_paths: "**/target/surefire-reports/TEST-*.xml"
-          check_name: Unit test results
-          fail_on_failure: false
 
       # Uploaded on failure so a red build can be diagnosed entirely from the Actions UI,
       # without anyone needing a local checkout that can resolve dependencies.
@@ -145,15 +142,8 @@ jobs:
           # Testcontainers' own startup checks are redundant on a GitHub runner and cost time.
           TESTCONTAINERS_RYUK_DISABLED: "false"
           TESTCONTAINERS_CHECKS_DISABLE: "true"
-        run: mvn ${{ env.MAVEN_ARGS }} verify -DskipITs=false 2>&1 | tee integration-tests.log
+        run: mvn verify -DskipITs=false 2>&1 | tee integration-tests.log
 
-      - name: Publish integration test report
-        uses: mikepenz/action-junit-report@v5
-        if: always()
-        with:
-          report_paths: "**/target/failsafe-reports/TEST-*.xml"
-          check_name: Integration test results
-          fail_on_failure: false
 
       - name: Collect container logs on failure
         if: failure()
@@ -198,7 +188,7 @@ jobs:
           cache: maven
 
       - name: Package
-        run: mvn ${{ env.MAVEN_ARGS }} package -DskipTests -DskipITs=true 2>&1 | tee package.log
+        run: mvn package -DskipTests -DskipITs=true 2>&1 | tee package.log
 
       # A shaded jar with no Main-Class, or one that silently dropped its
       # META-INF/services entries, still "builds". Assert the manifest is right.
@@ -227,14 +217,14 @@ jobs:
 
           # Spark must not be bundled: those dependencies are `provided` so the runtime supplies
           # them. If this fires, a Spark dependency lost its `provided` scope.
-          if unzip -l "$streaming_jar" | grep -q 'org/apache/spark/sql/SparkSession.class'; then
+          if unzip -l "$streaming_jar" | grep 'org/apache/spark/sql/SparkSession.class' >/dev/null; then
             echo "::error::Spark classes were bundled into the streaming uber-jar. Check that the Spark dependencies are still scope=provided."
             exit 1
           fi
           echo "OK: streaming jar does not bundle Spark"
 
           # The shared model must be bundled.
-          if ! unzip -l "$streaming_jar" | grep -q 'com/analytics/common/OrderEvent.class'; then
+          if ! unzip -l "$streaming_jar" | grep 'com/analytics/common/OrderEvent.class' >/dev/null; then
             echo "::error::streaming jar is missing the common module classes"
             exit 1
           fi

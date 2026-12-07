@@ -115,10 +115,20 @@ public final class EventParser implements Serializable {
                 functions.col("offset").as(EventSchema.KAFKA_OFFSET),
                 functions.col("timestamp").as(EventSchema.INGEST_TIME));
 
+        // PERMISSIVE can produce a non-null struct of null fields for invalid JSON.
+        // Preserve Spark's parse signal separately from field-level validation.
+        var parseSchema = EventSchema.EVENT_SCHEMA.add("_corrupt_record", DataTypes.StringType, true);
+        var fields = java.util.Arrays.stream(EventSchema.EVENT_SCHEMA.fieldNames())
+                .map(name -> functions.col("_parsed." + name).as(name))
+                .toArray(org.apache.spark.sql.Column[]::new);
         return decoded
-                .withColumn(EventSchema.EVENT_COLUMN,
-                        functions.from_json(functions.col(EventSchema.RAW_VALUE_COLUMN),
-                                EventSchema.EVENT_SCHEMA))
+                .withColumn("_parsed", functions.from_json(functions.col(EventSchema.RAW_VALUE_COLUMN),
+                        parseSchema, java.util.Map.of("columnNameOfCorruptRecord", "_corrupt_record")))
+                .withColumn(EventSchema.EVENT_COLUMN, functions.when(
+                        functions.col("_parsed").isNotNull()
+                                .and(functions.col("_parsed._corrupt_record").isNull()),
+                        functions.struct(fields)))
+                .drop("_parsed")
                 // coalesce to false: three-valued SQL logic already collapses these conjunctions
                 // to false rather than null, but a downstream `filter(not(valid))` behaves very
                 // differently if that ever stops being true, and silently dropping rejected rows
