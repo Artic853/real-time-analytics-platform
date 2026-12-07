@@ -28,7 +28,7 @@ services:
     image: apache/kafka:4.1.2
     container_name: rt-kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       # Single node acting as both broker and controller. KRaft needs no Zookeeper.
       KAFKA_NODE_ID: 1
@@ -71,7 +71,7 @@ services:
     image: redis:7-alpine
     container_name: rt-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
     volumes:
       - redis-data:/data
@@ -90,7 +90,7 @@ services:
     image: postgres:17-alpine
     container_name: rt-postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: metastore
       POSTGRES_USER: hive
@@ -112,7 +112,7 @@ services:
     image: apache/hive:standalone-metastore-4.2.0
     container_name: rt-hive-metastore
     ports:
-      - "9083:9083"
+      - "127.0.0.1:9083:9083"
     environment:
       SERVICE_NAME: metastore
       DB_DRIVER: postgres
@@ -144,8 +144,8 @@ services:
     image: apache/hive:4.2.0
     container_name: rt-hive-server2
     ports:
-      - "10000:10000"
-      - "10002:10002"
+      - "127.0.0.1:10000:10000"
+      - "127.0.0.1:10002:10002"
     environment:
       SERVICE_NAME: hiveserver2
       SERVICE_OPTS: >-
@@ -172,8 +172,8 @@ services:
     container_name: rt-spark-master
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
     ports:
-      - "7077:7077"
-      - "8080:8080"
+      - "127.0.0.1:7077:7077"
+      - "127.0.0.1:8080:8080"
     environment:
       SPARK_NO_DAEMONIZE: "true"
       SPARK_MASTER_HOST: spark-master
@@ -193,7 +193,7 @@ services:
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     ports:
       # 8081, deliberately not 8080 which the master UI already owns.
-      - "8081:8081"
+      - "127.0.0.1:8081:8081"
     environment:
       SPARK_NO_DAEMONIZE: "true"
       SPARK_WORKER_CORES: "2"
@@ -220,7 +220,7 @@ services:
     container_name: rt-analytics-api
     ports:
       # 8082: 8080 and 8081 are taken by the Spark UIs above.
-      - "8082:8082"
+      - "127.0.0.1:8082:8082"
     environment:
       SERVER_PORT: "8082"
       REDIS_HOST: redis

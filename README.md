@@ -16,6 +16,12 @@ section says exactly what is verified and what is not.
 
 ---
 
+## Build verification
+
+Use JDK 21 and Maven 3.9+. Run `mvn -B -ntp verify -DskipITs=true` for a local build. With Docker available, repeat with `-DskipITs=false` for Testcontainers. The CI runner uses `-s .github/maven-settings.xml` to read Maven Central through Google's mirror after the primary endpoint returned HTTP 429. Omit that option to use your own Maven settings. The test and packaging jobs propagate Maven failures even when saving logs through `tee`.
+
+The supplied Compose stack publishes service ports on loopback. Keep its sample credentials local. Verify ingestion, dashboard updates and restart recovery before considering a shared deployment.
+
 ## Contents
 
 - [Architecture](#architecture)
