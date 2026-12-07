@@ -35,8 +35,8 @@ import java.sql.Timestamp;
  * <h2>Nullability, and why the checks below still work</h2>
  * The field nullability flags mirror the contract's snippet exactly ({@code false}: all nine
  * fields are required). That does <b>not</b> mean Spark refuses to produce a null there.
- * {@code from_json} is itself a nullable expression: a payload that is not valid JSON yields a
- * null struct, and a payload that is valid JSON but missing a field yields a null for that field
+ * {@code EventParser} maps malformed input flagged by the JSON reader to a null struct.
+ * A payload that is valid JSON but missing a field yields a null for that field
  * regardless of the flag. Because the outer struct is nullable, {@code isNotNull} checks on its
  * children are never optimised away, so {@link #validEvent(String)} is a real runtime filter and
  * not a no-op the planner deletes.
