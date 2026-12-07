@@ -164,8 +164,15 @@ public class LiveMetricsBridge implements MessageListener {
             timer.shutdownNow();
         }
         if (container != null) {
-            container.stop();
-            container.destroy();
+            try {
+                container.stop();
+            } finally {
+                try {
+                    container.destroy();
+                } catch (Exception ex) {
+                    log.warn("Failed to destroy Redis listener container", ex);
+                }
+            }
         }
     }
 
